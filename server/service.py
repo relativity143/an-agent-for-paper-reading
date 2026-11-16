@@ -26,6 +26,8 @@ from .schema import explanation_schema, validate_explanation
 from . import records
 from . import map_layout
 from . import prerequisites as prerequisite_analysis
+from . import stages
+from . import stage_receipts
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "paper-foundations"
@@ -169,7 +171,8 @@ class Application:
 
     def health(self):
         with self.lock:
-            return {"version": __version__, **copy.deepcopy(self.backend_info)}
+            return {"version": __version__, **copy.deepcopy(self.backend_info),
+                    "features": ["record", "map", "prerequisites", "stages"]}
 
     def settings(self):
         with self.lock:
@@ -567,6 +570,10 @@ class Application:
                          "explained": [], "time": core.now()}
                 if point:
                     entry.update(point=explanation["point"], step=explanation["progress"].get("step"))
+                elif explanation["type"] == "deep":
+                    entry.update({key: value for key, value in stage_receipts.log_entry(explanation).items()
+                                  if key != "feedback"})
+                    entry["explained"] = []
                 state.setdefault("feedback_outbox", {})[identifier] = entry
                 # Record, deduplication receipt and re-explanation intent commit together.
                 core.write_json(path / "agent-state.json", state)
@@ -574,8 +581,8 @@ class Application:
             return self._record(state)
 
     def _request(self, request, data):
-        if not isinstance(request, dict) or request.get("mode") not in {"continue", "ask"}:
-            raise ValueError("mode 必须为 continue 或 ask。")
+        if not isinstance(request, dict) or request.get("mode") not in {"continue", "ask"} | stages.MODES:
+            raise ValueError("mode 必须为 continue、ask、recap、deep、position 或 next_reading。")
         version = request.get("record_version")
         if type(version) is not int or version < 0:
             raise ValueError("record_version 必须是本次确认过的非负整数版本。")
@@ -589,8 +596,8 @@ class Application:
         transient = {"reading_context": reading_context, "record_version": version}
         if session is not None:
             transient["reading_session"] = session
-        if request["mode"] == "continue":
-            return {"mode": "continue", **transient}
+        if request["mode"] != "ask":
+            return {"mode": request["mode"], **transient}
         out = {"mode": "ask", **transient}
         for name in ("quote", "question", "where"):
             value = request.get(name)
@@ -618,6 +625,8 @@ class Application:
         with core.file_lock(path / ".agent.lock"), self.lock:
             self._check_task_capacity(path.name)
             state = self._state(path)
+            if request["mode"] in stages.MODES and not any(item["type"] == "overview" for item in state["explanations"]):
+                raise ValueError("请先生成全文导读，再使用读完之后的阶段。")
             if self._record(state)["version"] != request["record_version"]:
                 raise RuntimeError("概念记录已更新，请重新读取并确认后再生成讲解。")
             if state["explanations"] and state["explanations"][-1]["id"] not in state["displayed"]:
@@ -680,9 +689,20 @@ class Application:
             if not events:
                 yield None
 
+    @staticmethod
+    def _mainline(state):
+        return [item for item in state["explanations"] if item["type"] in {"overview", "point"}]
+
+    @staticmethod
+    def _displayed_history(state):
+        displayed = set(state["displayed"])
+        return [{key: value for key, value in item.items() if key != "asked"}
+                for item in state["explanations"] if item["id"] in displayed]
+
     def _repeat_target(self, state, request):
-        if request["mode"] == "continue" and state["explanations"]:
-            last = state["explanations"][-1]
+        mainline = self._mainline(state)
+        if request["mode"] == "continue" and mainline:
+            last = mainline[-1]
             if last["type"] == "point" and last["id"] in state.get("unclear_explanations", []):
                 return last
         return None
@@ -706,7 +726,9 @@ class Application:
                 continue
             old = by_id.get(concept["explained_in"])
             if old:
-                examples = [item for item in old.get("concepts", [])
+                taught = old.get("concepts", []) if old["type"] != "deep" else [
+                    item for item in old.get("foundations", []) if item["taught"]]
+                examples = [item for item in taught
                             if item["name"].strip().casefold() == concept["name"].casefold()]
                 if examples:
                     earlier.append({"name": concept["name"], "explanation": old["id"],
@@ -715,7 +737,7 @@ class Application:
         # Resume the paper position, never an old assessment of the reader.
         # Old model prose can itself contain profile assumptions, so do not resend it.
         progress = []
-        for item in state["explanations"][-6:]:
+        for item in self._mainline(state)[-6:]:
             point = item["type"] == "point"
             entry = {"type": item["type"], "where": item.get("where"),
                      "step": item.get("progress", {}).get("step") if point else None}
@@ -766,6 +788,23 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
             raise ValueError("论文与历史超过 M1 上下文上限，请缩小阅读材料。")
         return prompt, pages
 
+    def _stage_prompt(self, path, data, request, state, kind, *, reading_context, record):
+        if data.get("source") in {"pdf_only", "local_pdf"}:
+            text, pages = extract_pdf(self.pdf_path(path.name))
+        else:
+            text, pages = core.paper_text(data), None
+        if len(text) > MAX_PAPER_CHARS:
+            raise ValueError("论文超过全文上下文上限，尚未生成本阶段内容。")
+        material = {"paper": path.name, "type": kind, "request": request,
+                    "reading_context": reading_context, "concept_record": record,
+                    "history": self._displayed_history(state), "paper_text": text,
+                    "source_url": public_source_url(data), "references": data.get("references", []),
+                    "pdf_pages": pages, "valid_ids": sorted(source_ids(data))}
+        prompt = stages.prompt(kind, material)
+        if len(prompt) > MAX_PROMPT_CHARS:
+            raise ValueError("论文与实际讲解历史超过上下文上限，尚未生成本阶段内容。")
+        return prompt, pages
+
     def _generate(self, task, path, data, request):
         with cancellation_context(task.cancellation):
             self._generate_scoped(task, path, data, request)
@@ -810,7 +849,7 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                         if old_key[:2] == session_key[:2] and old_key != session_key:
                             del self.reading_sessions[old_key]
                 current_ids = self.reading_sessions.get(session_key, ())
-                current_explanations = [item for item in state["explanations"] if item["id"] in current_ids]
+                current_explanations = [item for item in self._mainline(state) if item["id"] in current_ids]
                 if state["explanations"] and state["explanations"][-1]["id"] not in state["displayed"]:
                     if request["mode"] == "ask":
                         state["pending"] = request
@@ -818,29 +857,51 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                     task.emit("status", "恢复上一轮讲解，等待页面确认显示。")
                     task.emit("result", presented_explanation(state["explanations"][-1]))
                     return
-                kind = "point" if state["explanations"] else "overview"
-                effective = request if request["mode"] == "ask" else (state.get("pending") or request)
+                mainline = self._mainline(state)
+                stage_mode = request["mode"] in stages.MODES
+                if stage_mode:
+                    if not any(item["type"] == "overview" for item in mainline):
+                        raise ValueError("请先生成全文导读，再使用读完之后的阶段。")
+                    kind = request["mode"]
+                    if kind == "deep":
+                        outline, section = stages.deep_progress(self._displayed_history(state))
+                        if outline is None:
+                            kind = "deep_outline"
+                        elif section > len(outline["sections"]):
+                            raise ValueError("完整讲解已经讲完；可以继续提问，或回顾本篇与查看下一篇。")
+                else:
+                    kind = "point" if mainline else "overview"
+                effective = request if stage_mode or request["mode"] == "ask" else (state.get("pending") or request)
                 effective = {key: effective[key] for key in ("mode", "quote", "question", "where", "page")
                              if key in effective}
                 if request["mode"] == "ask":
                     state["pending"] = request
                     core.write_json(path / "agent-state.json", state)
                 if kind == "point" and effective["mode"] == "continue":
-                    last = state["explanations"][-1]
+                    last = mainline[-1]
                     next_item = last.get("next") if last["type"] == "overview" else last["progress"].get("next")
                     if next_item is None and self._repeat_target(state, effective) is None:
-                        raise ValueError("当前主线已讲完。可以选中原文提问；回顾与第二部分将在后续版本接入。")
+                        raise ValueError("当前主线已讲完。可以选中原文提问，或使用读完之后的阶段。")
             task.emit("status", "按本次说明核对原文，整理必要基础。")
-            prompt, pages = self._prompt(path, data, effective, state, kind, reading_context=reading_context,
-                                         current_explanations=current_explanations, record=record)
+            if stage_mode:
+                prompt, pages = self._stage_prompt(path, data, effective, state, kind,
+                                                  reading_context=reading_context, record=record)
+            else:
+                prompt, pages = self._prompt(path, data, effective, state, kind, reading_context=reading_context,
+                                             current_explanations=current_explanations, record=record)
             result = None
             for attempt in range(2):
-                task.emit("status", "生成导读。" if kind == "overview" else "补充基础并对应回原文。")
+                task.emit("status", {"overview": "生成导读。", "recap": "按实际讲解整理回顾与术语表。",
+                                     "deep_outline": "整理完整讲解的固定目录。", "deep": "继续完整讲解。",
+                                     "position": "依据本文引用整理领域位置。",
+                                     "next_reading": "结合本篇记录选择下一篇。"}.get(kind, "补充基础并对应回原文。"))
                 with self.lock:
                     task.cancellation.check()
                     if self.closed:
                         raise ValueError("服务正在关闭，本轮已取消。")
-                raw = backend.generate(prompt, explanation_schema(kind))
+                if len(prompt) > MAX_PROMPT_CHARS:
+                    raise ValueError("修正提示超过上下文上限，本轮未保存。")
+                raw = backend.generate(prompt, stages.schema(kind) if stage_mode else explanation_schema(kind))
                 task.cancellation.check()
                 try:
                     if not isinstance(raw, dict):
@@ -849,8 +910,14 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                     value.pop("asked", None)
                     if value.get("type") != kind:
                         raise ValueError("讲解类型不符。")
-                    result = validate_explanation(value, paper=path.name, valid_ids=source_ids(data), pdf=pages is not None)
-                    self._check_result(result, effective, state, data, pages, record=record)
+                    if stage_mode:
+                        result = stages.validate(value, kind=kind, paper=path.name, valid_ids=source_ids(data),
+                            pages=pages, record=record, history=self._displayed_history(state),
+                            references=data.get("references", []))
+                        records.mark_displayed(record, result, core.now())
+                    else:
+                        result = validate_explanation(value, paper=path.name, valid_ids=source_ids(data), pdf=pages is not None)
+                        self._check_result(result, effective, state, data, pages, record=record)
                     break
                 except ValueError as error:
                     if attempt:
@@ -872,7 +939,7 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                 if kind == "point":
                     latest["pending"] = None
                 core.write_json(path / "agent-state.json", latest)
-                if session_key:
+                if session_key and kind in {"overview", "point"}:
                     ids = self.reading_sessions.pop(session_key, [])
                     self.reading_sessions[session_key] = (ids + [result["id"]])[-6:]
                     while len(self.reading_sessions) > 128:
@@ -930,8 +997,8 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
             target = last["where"]
             if result["progress"].get("step") != last["progress"].get("step"):
                 raise ValueError("重讲同一点时 progress.step 必须保持不变。")
-        elif state["explanations"]:
-            last = state["explanations"][-1]
+        elif self._mainline(state):
+            last = self._mainline(state)[-1]
             next_item = last.get("next") if last["type"] == "overview" else last["progress"].get("next")
             target = next_item.get("where") if next_item else None
         if target:
@@ -961,7 +1028,7 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
         core.atomic_write(target, old.encode("utf-8"))
 
     def acknowledge(self, paper, identifier):
-        path, _ = self._load(paper)
+        path, data = self._load(paper)
         with core.file_lock(path / ".agent.lock"), self.lock:
             state = self._state(path)
             value = next((item for item in state["explanations"] if item["id"] == identifier), None)
@@ -983,8 +1050,21 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
             if point:
                 record.update(point=value["point"], step=value["progress"].get("step"),
                               quote=location.get("quote") or "", next=value["progress"]["next"])
+            elif value["type"] in stages.TYPES:
+                record = stage_receipts.log_entry(value)
+            if value["type"] == "recap":
+                # A late receipt for an older card must not replace a newer glossary.
+                shown = set(state["displayed"]) | {identifier}
+                latest_recap = next(item for item in reversed(state["explanations"])
+                                    if item["type"] == "recap" and item["id"] in shown)
+                target = path / "glossary.md"
+                if target.is_symlink():
+                    raise ValueError("术语表不是普通文件，已保留原文件。")
+                glossary = stage_receipts.glossary_markdown(latest_recap, title=data.get("title"),
+                                                           generated_at=core.now())
+                core.atomic_write(target, glossary.encode("utf-8"))
             # Crash recovery: a repeated receipt cannot append the same log twice.
-            if not any(item.get("explanation_id") == identifier and not item.get("feedback_id")
+            if record is not None and not any(item.get("explanation_id") == identifier and not item.get("feedback_id")
                        and item.get("feedback") is None for item in self.store.log_show(path.name, last=0)):
                 self.store.log_add(path.name, record)
             state["concept_record"] = updated

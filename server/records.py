@@ -153,15 +153,22 @@ def replace_record(current, items, now):
 
 
 def _expanded(explanation):
-    if explanation.get("type") != "point":
+    kind = explanation.get("type")
+    if kind not in {"point", "deep"}:
         return []
-    concepts = explanation.get("concepts")
+    field = "concepts" if kind == "point" else "foundations"
+    concepts = explanation.get(field)
     if not isinstance(concepts, list):
-        raise ValueError("讲解的 concepts 必须是数组。")
+        raise ValueError(f"讲解的 {field} 必须是数组。")
     names, seen = [], set()
     for concept in concepts:
         if not isinstance(concept, dict):
             raise ValueError("讲解概念必须是对象。")
+        if kind == "deep":
+            if type(concept.get("taught")) is not bool:
+                raise ValueError("完整讲解基础的 taught 必须是布尔值。")
+            if not concept["taught"]:
+                continue
         name = _name(concept.get("name"))
         if name.casefold() not in seen:
             names.append(name)
@@ -193,7 +200,7 @@ def _source(explanation):
 
 
 def mark_displayed(current, explanation, now):
-    """Record only concepts expanded in a displayed point explanation."""
+    """Record only concepts actually taught in a displayed point/deep segment."""
     current = validate_record(current)
     _timestamp(now)
     names = _expanded(explanation)
@@ -231,8 +238,8 @@ def normalize_feedback(body):
 def apply_feedback(current, explanation, body, now):
     """Apply reader status and note changes without replacing existing sources.
 
-    A newly named concept gets the referenced source only when this point really
-    expanded it; arbitrary reader-added concepts have null source fields. Unclear
+    A newly named concept gets the referenced source only when this explanation
+    actually taught it; arbitrary reader-added concepts have null source fields. Unclear
     leaves known entries entirely unchanged. An omitted note keeps the old note;
     explicit null clears it. Receipts/log deduplication belongs to the service.
     """

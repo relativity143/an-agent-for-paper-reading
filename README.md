@@ -136,7 +136,7 @@ arXiv HTML is preferred because most physics papers are on arXiv, and the HTML v
 
 ![Concept map mockup](docs/mockups/concept-map/preview.jpg)
 
-**Current delivery:** both the first local prototype and the local web reading interface are usable for personal reading trials. See [web/README.md](web/README.md) for the web interface; the installation and commands below cover the Skill and the command-line tools. The web interface has point-by-point explanations, the per-paper concept record with feedback, and the concept map; side chat, the recap and glossary, later stages and the evaluation remain planned. Explanation quality and learning effect have not been evaluated, so this does not establish that they work.
+**Current delivery:** the local web reader supports guided explanations, per-paper concept records, feedback, and saved concept maps. The M5 backend now adds recap/glossary, sequential deep explanations, the paper's position, and suggested next readings; see the [M5 handoff](docs/m5-delivery.md) for integration checks and citation-only source limits. See [web/README.md](web/README.md) for the interface; commands below cover the Skill. Side chat and cross-paper accumulation remain planned. Explanation quality and learning gains have not been evaluated.
 
 ## Evaluation plan
 
