@@ -14,6 +14,7 @@
   ],
   "off_route": [],
   "remaining": [
+   {"step": 1, "name": "问题与杂质模型", "range": "S1–S2.SS1"},
    {"step": 3, "name": "单杂质基线", "range": "S3"},
    {"step": 4, "name": "随机杂质与相边界", "range": "S4–S5"},
    {"step": 5, "name": "有限尺寸与临界参数", "range": "S6"},

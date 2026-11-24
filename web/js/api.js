@@ -227,9 +227,11 @@ function mockApi() {
     if (!canned) canned = (await getJson(`mock/explanations-${MOCK_PAPER}.json`)).explanations;
     return canned;
   }
-  // “读完之后”的四个阶段（4.10 节）的样例。deepDone 记完整讲解讲到第几段，0 表示目录还没给。
+  // “读完之后”的四个阶段（4.10 节）的样例。deepDone 记完整讲解已经显示到第几段，-1 表示目录还没显示。
+  // 和后端一样，确认显示之后才往前走。
   let stages = null;
   let deepDone = -1;
+  const deepShown = new Set();
   let stageCount = 0;
   const produced = new Map(); // 样例模式里已经给出的阶段对象，回执和反馈按编号找它
   async function stage(mode) {
@@ -254,7 +256,21 @@ function mockApi() {
         item.explained_at = entry ? entry.where : null;
       }
     }
-    if (mode === 'deep') deepDone += 1;
+    if (result.type === 'deep') {
+      // “前面讲过”要和概念记录对得上：记录里没有、没有讲过的位置或标了还不懂的，改成这里补讲。
+      const known = new Map(record.get().concepts.map((c) => [c.name.toLowerCase(), c]));
+      for (const item of result.foundations) {
+        if (item.taught) continue;
+        const entry = known.get(item.name.toLowerCase());
+        if (entry && entry.where && entry.status !== 'unsure') {
+          item.explained_at = entry.where;
+        } else {
+          item.taught = true;
+          item.explained_at = null;
+          item.itself = '（样例）这个基础在第一部分没有讲过，或者你标了“还不懂”，所以在这一段补讲。';
+        }
+      }
+    }
     produced.set(result.id, result);
     return result;
   }
@@ -279,7 +295,12 @@ function mockApi() {
     listExplanations: async () => [],
     // 样例模式不写任何读者数据；概念记录只留在这个标签页里。
     async acknowledge(paper, id) {
-      record.displayed(produced.get(id) || (await loadCanned()).find((x) => x.id === id));
+      const shown = produced.get(id);
+      if (shown && (shown.type === 'deep_outline' || shown.type === 'deep') && !deepShown.has(id)) {
+        deepShown.add(id);
+        deepDone += 1;
+      }
+      record.displayed(shown || (await loadCanned()).find((x) => x.id === id));
       return { id, displayed: true };
     },
     getRecord: async () => record.get(),

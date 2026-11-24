@@ -178,6 +178,98 @@ class ScriptedBackend:
         } for name in names]}
 
     @staticmethod
+    def stage(material):
+        """读完之后各阶段的固定输出（接口约定 4.10 节）。内容是占位文字，结构跟着实际历史走，这样才过得了后端的校验。"""
+        from server import stages  # 用它的内部函数算“这一点属于主线哪一步”，和校验保持一致
+        kind = material["type"]
+        history = material.get("history") or []
+        record = (material.get("concept_record") or {}).get("concepts", [])
+        pages = material.get("pdf_pages")
+        valid = material.get("valid_ids") or []
+        here = (lambda n: f"PDF 第 {n} 页") if pages else None
+
+        if kind == "recap":
+            route = [x for x in history if x.get("type") == "overview"][-1]["route"]["steps"]
+            points = [x for x in history if x.get("type") == "point"]
+            groups, off, done = {}, [], set()
+            for point in points:
+                step = stages._route_step(point, route, set(valid), pages)
+                key = (step, point["point"], json.dumps(point["where"], sort_keys=True))
+                if key in done:
+                    continue
+                done.add(key)
+                entry = {"point": point["point"], "where": point["where"],
+                         "foundations": [c["name"] for c in point.get("concepts", [])],
+                         "back": "固定样例：这一点怎样接回论文的论证。"}
+                (off if step is None else groups.setdefault(step, [])).append(entry)
+            fallback = here(1) if pages else valid[0]
+            glossary = [{"term": c["name"], "meaning": f"固定样例：“{c['name']}”在本文里指什么、起什么作用。",
+                         "first_seen": c.get("where") or fallback, "explained_at": None, "status": "untaught"}
+                        for c in record[:12]]
+            glossary.append({"term": "固定样例术语", "meaning": "完整讲解会用到、第一部分没讲过的词。",
+                             "first_seen": fallback, "explained_at": None, "status": "untaught"})
+            return {"type": "recap",
+                    "steps": [{"step": item["step"], "name": item["name"], "covered": groups[item["step"]]}
+                              for item in route if item["step"] in groups],
+                    "off_route": off,
+                    "remaining": [item for item in route if item["step"] not in groups],
+                    "note": None if points else "固定样例：第一部分没有逐点讲解，回顾只有主线和术语表。",
+                    "glossary": glossary,
+                    "next": "固定样例：哪条还不清楚可以直接问；没有的话可以开始完整讲解。"}
+
+        if kind == "deep_outline":
+            ranges = ([here(min(n, pages)) for n in (1, 2, 3)] if pages
+                      else [r if r in valid else valid[0] for r in ("S2.SS1", "S2.SS2", "S7")])
+            titles = ["设定与假设", "核心推导", "结论、证据与边界"]
+            return {"type": "deep_outline", "scope": "固定样例：只分三段，用来看目录和逐段讲解的流程。",
+                    "sections": [{"n": i + 1, "title": titles[i], "range": ranges[i]} for i in range(3)]}
+
+        if kind == "deep":
+            outline, number = stages.deep_progress(history)
+            section = outline["sections"][number - 1]
+            total = len(outline["sections"])
+            if pages:
+                page = int(re.search(r"\d+", section["range"])[0])
+                where = {"ids": [], "page": page, "quote": PDF_PAGES[page - 1][:40]}
+            else:
+                where = {"ids": [section["range"]], "page": None, "quote": None}
+            foundations = [{"name": f"固定样例基础 {number}", "taught": True, "use": "固定样例：这一段拿它做什么。",
+                            "itself": "固定样例：它本身是什么，这里当场补讲。", "explained_at": None}]
+            for concept in record:
+                # 第一部分讲过、读者没说不懂的，这一段直接用。
+                if concept["status"] in ("known", "explained") and concept.get("where"):
+                    foundations.append({"name": concept["name"], "taught": False, "use": "固定样例：这一段直接用它。",
+                                        "itself": None, "explained_at": concept["where"]})
+                    break
+            last = number == total
+            return {"type": "deep", "section": number, "sections_total": total,
+                    "title": section["title"], "range": section["range"], "where": where,
+                    "assumes": [], "foundations": foundations,
+                    "picture": f"固定样例：第 {number} 段先说结论和必要条件。",
+                    "body": f"固定样例：第 {number} 段的严谨正文。\n\n这里会写全符号、约定和适用条件，例如 $E = \\hbar\\omega$。",
+                    "simplified_before": ["固定样例：前面的某个说法是简化的。"] if number == 1 else [],
+                    "evidence": [{"claim": "固定样例结论。", "support": "固定样例：由哪张图或哪步计算支持。",
+                                  "strength": "固定样例：支持到什么程度。", "limits": "固定样例：局限。"}] if last else [],
+                    "unexpanded": [], "progress": {"text": f"固定样例：第 {number} 段，共 {total} 段。"},
+                    "highlights": [{**where, "label": "这一段"}]}
+
+        # 领域位置和下一篇：只从本篇参考文献里选编号不重复的第一条；没有参考文献就老实不列。
+        labels = [r.get("label") for r in material.get("references") or []]
+        usable = [r for r in material.get("references") or [] if r.get("label") and labels.count(r["label"]) == 1]
+        if not usable:
+            return {"type": kind, "items": [], "note": "固定样例：这篇没有解析出参考文献，这次不列。"}
+        reference = usable[0]
+        links = [link if isinstance(link, str) else link.get("url") for link in reference.get("links", [])]
+        common = {"name": f"固定样例：参考文献 {reference['label']}", "ref": reference["label"],
+                  "checked": "citation", "url": links[0] if links else None}
+        if kind == "position":
+            return {"type": "position", "note": "固定样例：只列一项。", "items": [{
+                **common, "role": "foundation", "what": "固定样例：那项工作做了什么。",
+                "relation": "固定样例：本文怎样依赖它。", "said_by": "authors"}]}
+        return {"type": "next_reading", "note": "固定样例：只列一篇。", "items": [{
+            **common, "kind": "notes", "why": "固定样例：为什么读它。", "missing": []}]}
+
+    @staticmethod
     def follow_record(output, record):
         """让输出里 assumes 的状态和读者的概念记录一致（接口约定 4.7 节），和真实模型该做的一样。"""
         known = {item["name"].strip().lower(): item for item in (record or {}).get("concepts", [])}
@@ -204,6 +296,9 @@ class ScriptedBackend:
         if material.get("type") == "prerequisites":
             # 开场的“本文需要哪些基础”：不占用讲解的固定输出，按论文给一份小清单。
             return self.prerequisites(material)
+        if material.get("type") in ("recap", "deep_outline", "deep", "position", "next_reading"):
+            # “读完之后”的四个阶段：按本轮材料里的实际历史和记录现编，不占用讲解的固定输出。
+            return self.stage(material)
         for paper, queue in self.scripts.items():
             if current and current.group(1) == paper:
                 repeat = material.get("repeat_point")
