@@ -43,7 +43,7 @@
         <h2 id="reading-context-heading">读这篇论文需要哪些基础？</h2>
         <p class="hint">先根据本文列出必需的知识，再由你选择已经会的和需要补的。开始前可以在右上角选模型。</p>
         <button type="button" data-context-prepare class="btn btn-primary">先看看需要哪些基础</button>
-        <p data-context-progress class="status" role="status"></p>
+        <p class="status context-progress"><span data-context-progress class="task-message" role="status"></span></p>
         <button type="button" data-context-stop class="btn btn-small" hidden>停止分析</button>
         <div data-context-choices hidden>
           <p id="reading-context-hint" class="hint">每项都可以选“不确定”。清单本身不会记成“讲过”或“已经会”；确认后保存你的选择，重新打开会再问。</p>
@@ -68,7 +68,7 @@
     <div id="cards" class="cards" aria-live="polite"></div>
 
     <form id="composer" class="composer">
-      <p id="status" class="status" role="status"></p>
+      <p class="status composer-status"><span id="status" role="status"></span></p>
       <div id="quote-chip" class="quote-chip" hidden>
         <span class="quote-label">选中的原文</span>
         <span id="quote-text" class="quote-text"></span>

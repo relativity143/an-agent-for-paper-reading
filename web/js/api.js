@@ -1,6 +1,8 @@
 // 接口层：真实后端和样例数据走同一组方法，页面其余部分不关心是哪一个。
 // 接口约定见 docs/agent-architecture.md 第 4 节。
 
+import { modelActivityLabel } from './task-progress.js';
+
 const MOCK_PAPER = '2610.27436v1';
 const MAX_RECONNECTS = 4;
 
@@ -44,13 +46,29 @@ export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 // 订阅一项任务。每项任务只有一个终态：result 或 error。
 // 连接意外断开时浏览器会自动带着 Last-Event-ID 重连；重连几次仍不行就放弃，
 // 但不重新发起生成，由页面从历史记录恢复。
-function watchTask(url, onStatus) {
+function watchTask(url, onStatus, onActivity) {
   return new Promise((resolve, reject) => {
     const events = new EventSource(url);
-    let failures = 0;
+    let failures = 0, lastActivity = '';
     const finish = (settle, value) => { events.close(); settle(value); };
-    events.addEventListener('open', () => { failures = 0; });
-    events.addEventListener('status', (event) => onStatus(event.data));
+    events.addEventListener('open', () => {
+      if (failures) onActivity?.(lastActivity ? `已重新连接 · 上次状态：${lastActivity}` : '已重新连接，等待状态更新');
+    });
+    events.addEventListener('status', (event) => {
+      failures = 0;
+      lastActivity = '';
+      onStatus(event.data);
+    });
+    events.addEventListener('model_status', (event) => {
+      let data;
+      try { data = JSON.parse(event.data); } catch { return; }
+      const label = modelActivityLabel(data);
+      if (label) {
+        failures = 0;
+        lastActivity = label;
+        onActivity?.(label, true);
+      }
+    });
     events.addEventListener('result', (event) => {
       try { finish(resolve, JSON.parse(event.data)); } catch {
         finish(reject, new ApiError('收到的讲解不是有效的数据。', 'model'));
@@ -65,6 +83,8 @@ function watchTask(url, onStatus) {
       failures += 1;
       if (events.readyState === EventSource.CLOSED || failures > MAX_RECONNECTS) {
         finish(reject, new ApiError('和本机服务的连接断开了，这一轮的结果还不知道。', 'disconnected'));
+      } else {
+        onActivity?.('连接中断，正在重连');
       }
     });
   });
@@ -96,10 +116,10 @@ function realApi(health) {
     saveRecord: (paper, version, concepts) => sendJson('PUT', `${paperUrl(paper)}/record`, { version, concepts }),
     // 本文基础分析独立于讲解：不携带读者背景、记录版本，也不发送显示回执。
     getPrerequisites: (paper) => getJson(`${paperUrl(paper)}/prerequisites`),
-    async preparePrerequisites(paper, onStatus, onTask) {
+    async preparePrerequisites(paper, onStatus, onTask, onActivity) {
       const { task } = await postJson(`${paperUrl(paper)}/prerequisites`, {});
       if (onTask) onTask(task);
-      return watchTask(`${base}/tasks/${encodeURIComponent(task)}/events`, onStatus);
+      return watchTask(`${base}/tasks/${encodeURIComponent(task)}/events`, onStatus, onActivity);
     },
     sendFeedback: (paper, feedback) => postJson(`${paperUrl(paper)}/feedback`, feedback),
     // 概念地图的位置和批注（4.8 节）。后端还没有这个接口时返回 null，页面改存在浏览器里。
@@ -129,10 +149,10 @@ function realApi(health) {
     // 卡片真正显示出来之后才调用；后端据此记录“讲过”。
     acknowledge: (paper, id) => postJson(`${paperUrl(paper)}/explanations/${encodeURIComponent(id)}/displayed`, {}),
     // onTask 拿到任务编号，“停止”要用它。
-    async explain(paper, request, onStatus, onTask) {
+    async explain(paper, request, onStatus, onTask, onActivity) {
       const { task } = await postJson(`${paperUrl(paper)}/explain`, request);
       if (onTask) onTask(task);
-      return watchTask(`${base}/tasks/${encodeURIComponent(task)}/events`, onStatus);
+      return watchTask(`${base}/tasks/${encodeURIComponent(task)}/events`, onStatus, onActivity);
     },
   };
 }

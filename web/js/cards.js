@@ -275,20 +275,26 @@ export function explanationCard(x) {
 export function pendingCard() {
   const card = document.createElement('div');
   card.className = 'card card-pending';
-  card.innerHTML = '<p class="pending-text">正在准备这一轮讲解…</p>'
+  card.innerHTML = '<p aria-live="off"><span class="pending-text task-message"></span></p>'
     + '<button type="button" class="btn btn-small pending-stop" hidden>停止这一轮</button>';
   return card;
 }
 
 // 出错提示。可以带一个按钮（如“恢复”“再试一次”）。
 // action 可以是一个按钮，也可以是几个按钮的数组。
-export function errorCard(message, action) {
+export function errorCard(message, action, detail) {
   const card = document.createElement('div');
   card.className = 'card card-error';
   card.setAttribute('role', 'alert');
   const text = document.createElement('p');
   text.textContent = message;
   card.append(text);
+  if (detail) {
+    const summary = document.createElement('p');
+    summary.className = 'status';
+    summary.textContent = detail;
+    card.append(summary);
+  }
   const actions = [].concat(action || []);
   if (actions.length) {
     const row = document.createElement('div');

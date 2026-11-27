@@ -2,10 +2,9 @@
 // 接口见 docs/agent-architecture.md 4.5、4.6 节。论文标题、作者、后端返回的说明都当作文字显示。
 
 import { MAX_UPLOAD_BYTES } from './api.js';
-
-const BACKEND_LABEL = { claude: 'Claude Code', codex: 'Codex', api: '模型 API' };
+import { backendLabel } from './task-progress.js';
 const BACKEND_NOTE = {
-  claude: '用本机已经登录的 Claude Code。',
+  claude: '沿用本机 Claude Code 的登录或 API 网关配置。',
   codex: '用本机已经登录的 Codex。',
   api: '用配置文件里填的模型接口。',
 };
@@ -24,10 +23,6 @@ function hasModelChoice(backend) {
 export function chosenModel(settings) {
   const backend = (settings.backends || []).find((b) => b.name === settings.backend);
   return backend && hasModelChoice(backend) && typeof backend.model === 'string' ? backend.model : '';
-}
-
-export function backendLabel(name) {
-  return BACKEND_LABEL[name] || name || '';
 }
 
 // 上传在请求头这一层被拒绝时，后端给的是英文短句；这里按状态码换成中文。

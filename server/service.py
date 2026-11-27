@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .backends import (BackendError, create_backend, backend_summary,
-                       TaskCancellation, cancellation_context)
+                       TaskCancellation, cancellation_context, progress_context)
 from .config import load_config
 from .settings import public_settings, prepare_settings_change
 from .catalog import paper_catalog
@@ -459,6 +459,17 @@ class Application:
             self._check_task_capacity(path.name)
             return self._submit_task(path, self._prepare_prerequisites)
 
+    def _call_model(self, task, backend, prompt, schema):
+        # Settings cannot change while this paper has an active task.
+        name = self.backend_info.get("backend")
+
+        def model_status(phase):
+            if name in {"claude", "codex", "api"}:
+                task.emit("model_status", {"backend": name, "phase": phase})
+
+        with progress_context(model_status):
+            return backend.generate(prompt, schema)
+
     def _prepare_prerequisites(self, task, path):
         with cancellation_context(task.cancellation):
             try:
@@ -494,7 +505,7 @@ class Application:
                 for attempt in range(2):
                     task.cancellation.check()
                     _check_prompt_length(prompt, "基础清单修正超过上下文上限，本轮未保存。", pdf=pages is not None)
-                    raw = backend.generate(prompt, prerequisite_analysis.schema())
+                    raw = self._call_model(task, backend, prompt, prerequisite_analysis.schema())
                     task.cancellation.check()
                     try:
                         result = prerequisite_analysis.validate(raw, valid_ids=source_ids(data), pages=pages)
@@ -921,7 +932,8 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                     if self.closed:
                         raise ValueError("服务正在关闭，本轮已取消。")
                 _check_prompt_length(prompt, "修正提示超过上下文上限，本轮未保存。", pdf=pages is not None)
-                raw = backend.generate(prompt, stages.schema(kind) if stage_mode else explanation_schema(kind))
+                schema = stages.schema(kind) if stage_mode else explanation_schema(kind)
+                raw = self._call_model(task, backend, prompt, schema)
                 task.cancellation.check()
                 try:
                     if not isinstance(raw, dict):

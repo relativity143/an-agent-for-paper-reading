@@ -1,4 +1,6 @@
 // 本文清单不表示读者掌握；选择只在本页保留，确认后才写入概念记录。
+import { startTaskProgress } from './task-progress.js';
+
 const LABELS = { known: '已经会', basics: '需要补', unsure: '不确定' };
 function node(tag, text, className) {
   const result = document.createElement(tag);
@@ -17,6 +19,7 @@ export function createReadingContext(root, { api, paper, setBusy, saveChoices, o
   let required = false, busy = false, editing = true, loading = false;
   let confirmed = null, session = null, items = [], selected = [], savedSelection = [], savedGoal = '';
   let task = null, stopping = false, preparing = false, generation = 0;
+  let activeProgress = null;
 
   function render() {
     root.hidden = !required;
@@ -91,33 +94,45 @@ export function createReadingContext(root, { api, paper, setBusy, saveChoices, o
     if (busy || loading || task || items.length) return;
     const version = generation;
     preparing = true;
-    error.textContent = ''; progress.textContent = '正在阅读本文并整理必需的基础…'; setBusy(true);
+    error.textContent = '';
+    const activity = startTaskProgress(progress, '正在准备本文基础清单…');
+    activeProgress = activity;
+    setBusy(true);
     try {
       const result = await api().preparePrerequisites(paper(), (text) => {
-        if (version === generation) progress.textContent = text;
-      }, (id) => { if (version === generation) { task = id; render(); } });
+        if (version === generation && !stopping) activity.setStage(text);
+      }, (id) => { if (version === generation) { task = id; render(); } },
+      (text, reported) => { if (version === generation && !stopping) activity.setActivity(text, reported); });
       if (version !== generation) return;
-      adopt(result); progress.textContent = ''; task = null;
+      adopt(result); task = null;
     } catch (reason) {
       if (version !== generation) return;
       const cleanupPending = /尚未完全(?:退出|停止)/.test(reason.message || '');
       error.textContent = cleanupPending ? failure(reason)
         : stopping && reason.kind === 'model' ? '已停止分析，尚未写入阅读记录。可以换模型后重试。'
         : reason.kind === 'disconnected' ? `${failure(reason)}分析可能仍在运行，请先点击“停止分析”再重试。` : failure(reason);
-      progress.textContent = '';
+      if (!stopping && reason.kind === 'model' && !cleanupPending) {
+        error.append(node('span', activity.failureDetail(), 'task-failure-detail'));
+      }
       if (reason.kind !== 'disconnected' && !cleanupPending) task = null;
-    } finally { if (version === generation) { preparing = false; stopping = false; setBusy(false); render(); onChange(); } }
+    } finally {
+      activity.finish();
+      activeProgress = null;
+      if (version === generation) { preparing = false; stopping = false; setBusy(false); render(); onChange(); }
+    }
   });
   stop.addEventListener('click', async () => {
     if (!task || stopping) return;
     const stoppingTask = task;
     stopping = true; render();
+    activeProgress?.setActivity('正在停止分析…');
     try {
       await api().cancelTask(stoppingTask);
       if (!busy) { task = null; stopping = false; progress.textContent = ''; error.textContent = '已停止分析，可以重新开始。'; render(); }
     } catch (reason) {
       // 取消响应和 SSE 终态可能交错；取消失败仍须保留原任务的再次停止入口。
       task = stoppingTask; stopping = false; error.textContent = failure(reason); render();
+      activeProgress?.setActivity('');
     }
   });
   confirm.addEventListener('click', async () => {

@@ -276,10 +276,10 @@ def create_server(app, *, port=8765, web_root=None) -> ThreadingHTTPServer:
                         raise ValueError("Invalid event ID")
                     if event_id <= last_id:
                         continue
-                    if kind not in {"status", "result", "error"}:
+                    if kind not in {"status", "model_status", "result", "error"}:
                         raise ValueError("Invalid event type")
                     data = (json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-                            if kind == "result" else str(payload))
+                            if kind in {"model_status", "result"} else str(payload))
                     data = data.replace("\r\n", "\n").replace("\r", "\n")
                     frame = f"id: {event_id}\nevent: {kind}\n" + "".join(f"data: {line}\n" for line in data.split("\n")) + "\n"
                     self.wfile.write(frame.encode("utf-8"))

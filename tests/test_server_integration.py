@@ -9,6 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from server.backends import report_progress
 from server.http import create_server
 from server.service import Application, core
 
@@ -174,6 +175,48 @@ class ServerIntegrationTests(unittest.TestCase):
                                          headers={"Last-Event-ID": str(events[-1][0])})
         self.assertEqual((status, replay), (200, b""))
         return json.loads(events[-1][2])
+
+    def test_live_model_status_arrives_before_result_and_replays_from_cursor(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.app.backend_info["backend"] = "claude"
+
+        def generate(prompt, schema):
+            report_progress("waiting")
+            report_progress("thinking")
+            if not release.wait(4):
+                raise AssertionError("model status was buffered until completion")
+            report_progress("generating")
+            return overview()
+
+        self.backend.generate = generate
+        path = f"/api/papers/{PAPER}/explain"
+        task_id = self.json_request("POST", path, {"mode": "continue",
+            "reading_context": "Basic concepts", "record_version": 0}, expected=202)["task"]
+        events = f"/api/tasks/{task_id}/events"
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        try:
+            connection.request("GET", events)
+            with connection.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                # Read each frame while the fake provider is still blocked.
+                while True:
+                    line = response.readline()
+                    self.assertTrue(line, "stream ended before the thinking event")
+                    if line.startswith(b"id: "):
+                        cursor = int(line[4:])
+                    if line == b"event: model_status\n":
+                        status = json.loads(response.readline().removeprefix(b"data: "))
+                        if status == {"backend": "claude", "phase": "thinking"}:
+                            break
+                self.assertFalse(self.app.get_task(task_id).done)
+        finally:
+            release.set()
+            connection.close()
+        _, _, body = self.request("GET", events, headers={"Last-Event-ID": str(cursor)})
+        self.assertNotIn(b'"phase":"thinking"', body)
+        self.assertIn(b'event: model_status\ndata: {"backend":"claude","phase":"generating"}', body)
+        self.assertEqual(body.count(b"event: result"), 1)
 
     def acknowledge(self, result):
         response = self.json_request("POST", f'/api/papers/{PAPER}/explanations/{result["id"]}/displayed', {})

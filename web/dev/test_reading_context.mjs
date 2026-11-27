@@ -25,6 +25,13 @@ const browser = await chromium.launch({ executablePath: process.env.CHROME_EXECU
 console.log(`临时测试浏览器已启动（测试 PID ${process.pid}）。`);
 try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  await context.addInitScript(() => {
+    window.modelUpdates = [];
+    new MutationObserver(() => {
+      const label = document.querySelector('.task-activity')?.textContent;
+      if (label && label !== window.modelUpdates.at(-1)) window.modelUpdates.push(label);
+    }).observe(document, { childList: true, subtree: true, characterData: true });
+  });
   const page = await context.newPage();
   page.on('pageerror', error => browserErrors.push(error.message));
   await context.route('**/*', async route => {
@@ -39,7 +46,7 @@ try {
         return route.fulfill({ status: 200, contentType: types[path.extname(filename)] || 'application/octet-stream', body: await readFile(filename) });
       } catch { return route.fulfill({ status: 404, body: 'not found' }); }
     }
-    if (pathname === '/api/health') return json({ backend: 'codex' });
+    if (pathname === '/api/health') return json({ backend: 'codex', features: ['stages'] });
     if (pathname === '/api/settings') return json({ backend: 'codex', backends: [{ name: 'codex', available: true, model: 'test-model' }], timeout_seconds: 120 });
     if (pathname === '/api/papers') return json({ papers: [{ paper, title: content.title, authors: content.authors }] });
     if (pathname.endsWith('/content')) return json(content);
@@ -80,7 +87,7 @@ try {
       let release;
       const held = explanationMode === 'hold' ? new Promise(resolve => { release = resolve; }) : null;
       tasks.set(task, { kind: 'explain', mode: explanationMode, result, held, release });
-      if (!held) history.push(result);
+      if (!held && explanationMode !== 'timeout') history.push(result);
       return json({ task });
     }
     if (pathname.endsWith('/cancel')) {
@@ -97,16 +104,46 @@ try {
     }
     if (pathname.endsWith('/events')) {
       const task = tasks.get(pathname.split('/')[3]);
-      if (task.mode === 'disconnect') return route.abort('failed');
+      const stream = body => route.fulfill({ status: 200, contentType: 'text/event-stream', body });
+      const backend = task.kind === 'prepare' ? 'claude' : 'codex';
+      const activity = phase => `event: model_status\ndata: ${JSON.stringify({ backend, phase, ignored: '内容不得显示' })}\n\n`;
+      if (task.mode === 'disconnect') {
+        task.connections = (task.connections || 0) + 1;
+        return stream('retry: 100\n\n');
+      }
+      if (task.mode === 'hold') {
+        // Playwright 在浏览器网络层添加 Last-Event-ID 前拦截请求，按连接次数提供后续事件。
+        task.connections = (task.connections || 0) + 1;
+        if (task.connections === 1) return stream('retry: 100\nid: 1\n' + activity('processing') + activity('thinking') + activity('unknown') + 'event: model_status\ndata: malformed\n\n');
+        if (task.connections === 2) return stream('id: 2\nevent: status\ndata: 正在修正一次。\n\n' + activity('generating'));
+        assert.equal(task.connections, 3, '重连使用同一个任务');
+      }
+      if (task.mode === 'timeout') return stream(activity('waiting') + activity('processing') + 'event: error\ndata: 模型超时\n\n');
+      if (task.mode === 'fail') return stream(activity('thinking') + 'event: error\ndata: 基础分析失败\n\n');
       if (task.held) await task.held;
       if (task.kind === 'prepare' && task.mode === 'normal') cached = true;
       const body = task.mode.startsWith('cleanup') ? 'event: error\ndata: 模型进程或连接尚未完全退出，请再次停止。\n\n'
-        : ['hold', 'fail'].includes(task.mode) ? 'event: error\ndata: 分析已停止或失败\n\n' : `event: status\ndata: 整理本文基础…\n\nevent: result\ndata: ${JSON.stringify(task.result)}\n\n`;
+        : task.mode === 'hold' ? 'event: error\ndata: 分析已停止或失败\n\n' : `event: status\ndata: 整理本文基础…\n\nevent: result\ndata: ${JSON.stringify(task.result)}\n\n`;
       return route.fulfill({ status: 200, contentType: 'text/event-stream', body });
     }
     if (/^\/api\/papers\/[^/]+$/.test(pathname)) return json({ paper: pathname.split('/')[3], title: content.title, authors: content.authors, pending });
     return json({ error: `Unexpected request: ${request.method()} ${pathname}` }, 500);
   });
+  const assertReplayed = async backend => {
+    try {
+      await page.waitForFunction(label => window.modelUpdates.includes(label), `${backend} 正在生成回复`, { timeout: 8000 });
+    } catch (error) {
+      const updates = await page.evaluate(() => window.modelUpdates.slice(-12));
+      const connections = [...tasks.values()].at(-1).connections;
+      throw new Error(`SSE updates=${JSON.stringify(updates)} connections=${connections}`, { cause: error });
+    }
+    const phases = await page.evaluate(() => window.modelUpdates);
+    assert.ok(phases.includes(`${backend} 已开始处理，等待输出`));
+    assert.ok(phases.includes(`${backend} 正在思考`));
+    assert.ok(phases.includes('连接中断，正在重连'));
+    assert.ok(phases.includes(`已重新连接 · 上次状态：${backend} 正在思考`));
+    assert.ok(!phases.some(label => /unknown|malformed|内容不得显示/.test(label)));
+  };
   const prepare = page.locator('[data-context-prepare]'), confirm = page.locator('[data-context-confirm]');
   const input = page.locator('[data-context-input]'), next = page.locator('#continue-btn'), ask = page.locator('#ask-btn');
   const waitIdle = () => page.waitForFunction(() => !document.querySelector('[data-context-confirm]').disabled);
@@ -157,7 +194,13 @@ try {
   await page.locator('.receipt-warning button').click(); await page.waitForFunction(() => !document.querySelector('#continue-btn').disabled);
   explanationMode = 'hold'; await page.locator('#question').fill('停止后仍要保留'); await ask.click();
   await page.locator('.pending-stop').waitFor(); assert.equal(await page.locator('[data-context-edit]').isDisabled(), true);
+  await assertReplayed('Codex');
+  await page.locator('.composer-status .task-elapsed', { hasText: /已等 \d+ 秒/ }).waitFor();
+  assert.match(await page.locator('.card-pending .task-elapsed').textContent(), /已等 \d+ 秒/);
   await page.locator('.pending-stop').click(); await page.locator('.card-stopped').waitFor(); await waitIdle();
+  assert.equal(await page.locator('.task-activity').count(), 0);
+  assert.equal(await page.locator('#status').textContent(), '');
+  assert.doesNotMatch(await page.locator('.card-stopped').textContent(), /最后模型状态/);
   assert.ok(await page.locator('[data-pending]').count() > 0);
 
   await page.reload(); await waitIdle();
@@ -189,17 +232,31 @@ try {
   assert.ok(Object.keys(storage.local).every(key => ['paperread-view', 'paperread-split'].includes(key)), 'only existing layout preferences may persist, never prerequisite choices');
   assert.ok(writes.every(body => !Object.hasOwn(body, 'reading_context') && !Object.hasOwn(body, 'reading_session')));
 
+  explanationMode = 'timeout';
+  await page.locator('#stage-btn').click(); await page.getByRole('menuitem', { name: /回顾与术语表/ }).click();
+  await page.locator('.card-error').waitFor(); await waitIdle();
+  assert.match(await page.locator('.card-error').textContent(), /最后模型状态：Codex 已开始处理，等待输出 · 用时/);
+  assert.equal(await page.locator('.task-activity').count(), 0);
+  assert.equal(await page.locator('#status').textContent(), '');
+
   cached = false; prereqMode = 'fail'; await page.goto(`https://reading.test/?paper=${paper}`); await waitIdle();
   await prepare.click(); await waitIdle(); assert.equal(await input.isVisible(), false); assert.equal(await next.isDisabled(), true);
+  assert.match(await page.locator('[data-context-error]').textContent(), /最后模型状态：Claude Code 正在思考 · 用时/);
+  assert.equal(await page.locator('.task-activity').count(), 0);
   prereqMode = 'conflict'; await prepare.click(); await waitIdle(); assert.match(await page.locator('[data-context-error]').textContent(), /已有任务/);
   prereqMode = 'hold'; const savedBeforeStop = saves.length; await prepare.click(); await page.locator('[data-context-stop]').waitFor();
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
   assert.equal(await page.locator('[data-context-stop]').isVisible(), true, 'bfcache keeps in-flight analysis cancellation');
   assert.equal(await prepare.isDisabled(), true);
-  await page.locator('[data-context-stop]').click(); await waitIdle(); assert.match(await page.locator('[data-context-error]').textContent(), /停止/);
+  await assertReplayed('Claude Code');
+  await page.locator('[data-context-stop]').click(); await waitIdle();
+  assert.equal(await page.locator('.task-activity').count(), 0);
+  assert.doesNotMatch(await page.locator('[data-context-error]').textContent(), /最后模型状态/);
+  assert.match(await page.locator('[data-context-error]').textContent(), /停止/);
   assert.equal(saves.length, savedBeforeStop); assert.equal(await input.isVisible(), false);
   prereqMode = 'disconnect'; await prepare.click();
   await page.waitForFunction(() => document.querySelector('[data-context-error]').textContent.includes('分析可能仍在运行'));
+  assert.equal([...tasks.values()].at(-1).connections, 5, 'empty reconnects stop after four retries');
   const beforeReconnect = preparations.length;
   assert.equal(await prepare.isDisabled(), true); await prepare.dispatchEvent('click');
   assert.equal(preparations.length, beforeReconnect, 'disconnected analysis cannot spawn duplicate request');
@@ -225,5 +282,5 @@ try {
   await page.goto('https://reading.test/?mock=1'); await page.locator('.card[data-id]').waitFor();
   assert.equal(await page.locator('#reading-context').isVisible(), false);
   assert.deepEqual(browserErrors, []);
-  console.log('PASS: prerequisite-first/cache/blank choices, no implicit knowledge, preserved sources/unlisted records, old-record edit/clear, versioned save/409/failure, context/session/receipts/cancel, reopen/mobile/map/settings/library/static mock.');
+  console.log('PASS: prerequisite-first/cache/blank choices, no implicit knowledge, preserved sources/unlisted records, old-record edit/clear, versioned save/409/failure, context/session/receipts/cancel, native SSE progress/reconnect, timeout detail, reopen/mobile/map/settings/library/static mock.');
 } finally { await browser.close(); console.log('本次临时测试浏览器已关闭。'); }

@@ -16,7 +16,7 @@ macOS 可以直接双击仓库根目录的 [start.command](../start.command)。�
 python3 -m server --open
 ```
 
-默认地址是 `http://127.0.0.1:8765`，占用时以窗口打印的实际地址为准。默认选择已安装的 Claude Code，沿用本机登录；安装可用不等于已通过模型认证。`--port 8766` 可修改首选端口。关闭时取消排队任务、停止所属 CLI 进程组并中断活动连接；独立主进程对仍阻塞的网络线程最多再等待 3 秒。同一数据目录只启动一个服务。
+默认地址是 `http://127.0.0.1:8765`，占用时以窗口打印的实际地址为准。默认选择已安装的 Claude Code，沿用本机登录或 Claude CLI 的 API 网关配置。设置中的可用性只检查程序是否已安装。`--port 8766` 可修改首选端口。关闭时取消排队任务、停止所属 CLI 进程组并中断活动连接；独立主进程对仍阻塞的网络线程最多再等待 3 秒。同一数据目录只启动一个服务。
 
 服务在同一地址提供 `web/` 静态文件与 `/api`，无需另启静态服务器。没有前端文件时首页显示服务提示，API 仍可使用。
 
@@ -58,7 +58,7 @@ Claude/Codex 的 `model:null` 跟随命令行程序默认值；可选的 `model_
 
 默认单次模型调用时限为 600 秒，可设为 30–600 秒整数；已有配置里的显式时限不会自动覆盖。API 网络重试共用本次时限；结构/定位修正的第二次模型调用另算完整时限，一轮最多接近两倍设置值。600 秒是本轮约定的可配置上限，不保证所有模型和网络环境都能在限时内完成；真实试跑与限制见 [计时记录](../docs/m1-round2-live-trial.md)。
 
-CLI 每轮使用临时工作目录，关闭工具、MCP、自定义指令及相关能力，并限定时间与输出长度；需要支持这些开关的较新版本。CLI 模式当前支持 macOS/Linux，Windows 可用 API 模式。Claude 的安全模式保留本机认证助手和模型设置；Codex 使用忽略用户自定义配置的模式，需要自定义模型服务时可用 API 分支。任务不会把提示或密钥放到命令行参数中；结构 schema 会作为参数或临时文件传入。
+CLI 每轮使用临时工作目录，关闭工具、MCP、自定义指令及相关能力，并限定时间与输出长度；需要支持这些开关的较新版本。CLI 模式当前支持 macOS/Linux，Windows 可用 API 模式。Claude 的安全模式保留本机认证助手和模型设置。使用 Anthropic 兼容网关时，在阅读器选择「Claude Code」即可沿用 CLI 的配置。通过环境变量设置网关时，从已配置该环境的终端启动阅读器，使子进程能取得地址、API key 或 Bearer token。Codex 使用忽略用户自定义配置的模式，需要自定义模型服务时可用 API 分支。任务不会把提示或密钥放到命令行参数中；结构 schema 会作为参数或临时文件传入。
 
 **所有模型调用的 effort 固定为 `high`。** Claude Code 显式传入 `--effort high`，Codex 显式覆盖 `model_reasoning_effort="high"`，Chat Completions API 请求固定携带 `reasoning_effort:"high"`（字段见 [OpenAI 推理参数说明](https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort)）。默认模型、自定义模型、切换后端和修正重试均沿用此规则，不增加 effort 选择项。API 提供方或模型须支持此参数，不支持时报告错误，不静默降级。此设置作用于阅读 Agent 的请求；更新代码后重启阅读服务生效。
 
@@ -78,7 +78,7 @@ M5 在 `explain` 增加 `recap/deep/position/next_reading`，健康检查用 `fe
 
 1. `POST /api/papers` 打开论文，随后读取 `/content`、`/explanations` 和 `/prerequisites`。尚无基础清单时，读者点击“先看看需要哪些基础”，向 `/prerequisites` 提交空对象并通过 SSE 获取清单。已有清单可以复用，打开页面不自动调用模型。
 2. 先展示每项基础是什么、本文如何用到，再请读者选择“已经会／需要补／不确定”。选择保存到本篇概念记录，清单外旧记录另行确认，每次重新打开都重新选择。随后 `POST /api/papers/<paper>/explain` 请求体为 `{"mode":"continue","reading_context":"本次选择与目标","reading_session":"本页随机UUID","record_version":0}`，或带选中文本的 `ask`。`reading_context` 与当前 `record_version` 必填；版本过期返回 409，不启动模型。基础分析不读取旧档案和记录，清单不算已经讲过。详见 [开场流程](../docs/prerequisites-first-delivery.md) 与 [M2 交付](../docs/m2-delivery.md)。
-3. 使用返回的任务编号订阅 `/api/tasks/<task>/events`。`status` 和 `error` 是普通文字；`result` 对基础分析是 `{paper,ready,items}`，对 `explain` 是 JSON 讲解对象。每个任务只有一个终态。SSE 支持 `Last-Event-ID`，终态后连接关闭；基础清单不发送显示回执。
+3. 使用返回的任务编号订阅 `/api/tasks/<task>/events`。`model_status` 是含 `backend` 和 `phase` 的 JSON 对象，记录后端实际报告的运行阶段。客户端可以随普通状态事件一起重放。`status` 和 `error` 是普通文字；`result` 对基础分析是 `{paper,ready,items}`，对 `explain` 是 JSON 讲解对象。每个任务只有一个终态。SSE 支持 `Last-Event-ID`，终态后连接关闭；基础清单不发送显示回执。
 4. **卡片成功显示后**，调用 `POST /api/papers/<paper>/explanations/<id>/displayed`，请求体 `{}`。重开历史时同样调用；重复请求幂等。只有这一步才写阅读日志及实际讲过的概念。
 5. 生成期间可 `POST /api/tasks/<task>/cancel`，请求体 `{}`；成功返回 `{task,cancelled:true}`。事件流以中文 error 结束，不保存本轮讲解，可立即重试；别的论文不受影响。已经结束的任务再次取消也成功，保留已保存结果；未知任务 404。API 断开本机连接不保证提供商立即停止计费。
 

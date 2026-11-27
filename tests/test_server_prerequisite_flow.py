@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import test_server_service as fixtures
-from server.backends import BackendError
+from server.backends import BackendError, report_progress
 from server.service import Application, core
 
 PAPER = fixtures.PAPER
@@ -168,6 +168,27 @@ class PrerequisiteFlowTests(unittest.TestCase):
             self.assertEqual(self.prepare()[1], "error")
         self.assertEqual(target.read_bytes(), before)
         self.assertEqual({p.name for p in self.path.iterdir()}, {"paper.json", "prerequisites.json"})
+
+    def test_prerequisite_model_phases_only_for_a_real_attempt(self):
+        self.app.backend_info["backend"] = "api"
+
+        def generate(prompt, schema):
+            report_progress("waiting")
+            report_progress("waiting")
+            report_progress("provider's private debug text")
+            report_progress("validating")
+            return requirements()
+
+        self.backend.generate = generate
+        for cached in (False, True):
+            identifier = self.app.prepare_prerequisites(PAPER)
+            self.assertEqual(self.finish(identifier)[1], "result")
+            phases = [payload for _, kind, payload in self.app.task_events(identifier)
+                      if kind == "model_status"]
+            expected = [] if cached else [{"backend": "api", "phase": phase}
+                                          for phase in ("waiting", "validating")]
+            self.assertEqual(phases, expected)
+        self.assertNotIn("model_status", (self.path / "prerequisites.json").read_text())
 
     def test_context_limits_fail_before_backend_without_truncating_source(self):
         with patch("server.service.MAX_PAPER_CHARS", 1):

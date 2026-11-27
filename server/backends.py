@@ -11,6 +11,8 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
+import selectors
 import shutil
 import signal
 import socket
@@ -23,6 +25,8 @@ from urllib import error, request
 from .config import Config, is_loopback_url
 
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+# Streaming protocols repeat envelopes and partial blocks around the answer.
+MAX_STREAM_BYTES = 8 * MAX_OUTPUT_BYTES
 MAX_PROMPT_BYTES = 2 * 1024 * 1024
 FIXED_REASONING_EFFORT = "high"
 
@@ -39,8 +43,15 @@ _CLI_ENV_KEYS = {
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
-    "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_HOME",
-    "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
+}
+_PROVIDER_ENV_KEYS = {
+    "codex": {"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_HOME"},
+    "claude": {
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
+    },
 }
 
 
@@ -110,6 +121,32 @@ class TaskCancellation:
 
 
 @contextmanager
+def progress_context(callback):
+    """Observe only normalized phases on the generating thread, once per change."""
+    previous = getattr(_TASK_CONTEXT, "progress", None)
+    _TASK_CONTEXT.progress = {"callback": callback, "last": None, "count": 0} if callback is not None else None
+    try:
+        yield
+    finally:
+        _TASK_CONTEXT.progress = previous
+
+
+PROGRESS_PHASES = ("starting", "waiting", "processing", "thinking", "generating", "validating")
+
+
+def report_progress(phase):
+    context = getattr(_TASK_CONTEXT, "progress", None)
+    if not context or phase not in PROGRESS_PHASES or context["last"] == phase:
+        return
+    # Bound a noisy provider's transitions, while allowing the final local check.
+    if context["count"] >= 64 and phase != "validating":
+        return
+    context["last"] = phase
+    context["count"] += 1
+    context["callback"](phase)
+
+
+@contextmanager
 def cancellation_context(cancellation):
     """Keep generate(prompt, schema) compatible with existing injected backends."""
     previous = getattr(_TASK_CONTEXT, "cancellation", None)
@@ -170,15 +207,45 @@ def _cli_failure(output, name="模型命令行程序"):
                                      "model does not exist", "model is not available", "unsupported model",
                                      "invalid_model", "does not support", "invalid model name")):
         return "模型名可能不对，或当前账号无权使用；请在设置中换一个模型，或恢复默认模型。"
+    if any(term in text for term in ("rate_limit_error", "rate limit", "too many requests")) or re.search(r"\b429\b", text):
+        return f"{name}的服务暂时限流，请稍后重试，或检查服务商的额度。"
     if any(term in text for term in ("not logged in", "not authenticated", "authentication", "unauthorized",
                                      "invalid api key", "invalid_api_key", "login required", "please log in",
-                                     "please login", "token expired", "401", "403")):
-        return f"{name}尚未登录、登录已过期或无访问权限；请先在本机完成登录并检查账号权限，再重试。"
+                                     "please login", "token expired")) or re.search(r"\b(?:401|403)\b", text):
+        return f"{name}认证失败或无访问权限，请检查本机登录、自定义服务的凭据和模型权限后重试。"
     if any(term in text for term in ("unknown option", "unrecognized option", "unexpected argument", "unknown flag")):
         return f"{name}版本太旧或不支持所需参数，请更新后重试。"
     if any(term in text for term in ("timed out", "timeout")):
         return TIMEOUT_MESSAGE
     return f"{name}生成失败，请检查本机登录和网络；若指定了模型，模型名可能不对，请换一个或恢复默认。"
+
+
+def _cli_error_diagnostic(event, depth=0):
+    """Select error/status fields, excluding unrelated provider metadata."""
+    if depth > 4:
+        return ""
+    if isinstance(event, str):
+        return event[:8192]
+    if isinstance(event, list):
+        return " ".join(_cli_error_diagnostic(item, depth + 1) for item in event[:4])
+    if not isinstance(event, dict):
+        return ""
+    for key in ("api_error_status", "status_code", "status", "code"):
+        value = event.get(key)
+        if value in (401, 403, 429, "401", "403", "429"):
+            return f"HTTP {value}"
+    # A provider's typed error is stronger evidence than its message.
+    for key in ("code", "error_code", "type"):
+        value = event.get(key)
+        if value in ("authentication_error", "permission_error", "invalid_api_key", "unauthorized"):
+            return "authentication_error"
+        if value in ("rate_limit_error", "rate_limit_exceeded"):
+            return "rate_limit_error"
+    nested = _cli_error_diagnostic(event.get("error"), depth + 1)
+    if nested:
+        return nested
+    return " ".join(_cli_error_diagnostic(event.get(key), depth + 1)
+                    for key in ("code", "message", "result", "errors", "subtype"))
 
 
 def backend_summary(config: Config) -> dict:
@@ -242,6 +309,101 @@ def _stop_process_group(process: subprocess.Popen) -> None:
     process.wait(timeout=2)
 
 
+def _complete_lines(pending, chunk):
+    """Yield complete byte lines even if a read split UTF-8 or an event envelope."""
+    parts = chunk.split(b"\n")
+    pending.extend(parts[0])
+    if len(parts) > 1:
+        yield bytes(pending)
+        pending.clear()
+        yield from parts[1:-1]
+        pending.extend(parts[-1])
+
+
+def _report_cli_event(provider, line):
+    try:
+        event = json.loads(line)
+    except (ValueError, UnicodeError, RecursionError):
+        return  # The final parser handles malformed output and provider errors.
+    if not isinstance(event, dict):
+        return
+    kind = event.get("type")
+    if provider == "codex":
+        if kind == "turn.started":
+            report_progress("processing")
+            return
+        item = event.get("item")
+        if not isinstance(item, dict) or kind not in ("item.started", "item.updated", "item.completed"):
+            return
+        if item.get("type") == "reasoning":
+            report_progress("thinking")
+        elif item.get("type") == "agent_message":
+            report_progress("generating")
+        else:
+            return
+        if kind == "item.completed":
+            report_progress("waiting")
+    elif kind == "stream_event" and isinstance(event.get("event"), dict):
+        raw = event["event"]
+        if raw.get("type") == "message_start":
+            report_progress("processing")
+        elif raw.get("type") == "content_block_start":
+            block = raw.get("content_block")
+            if not isinstance(block, dict):
+                return
+            if block.get("type") in ("thinking", "redacted_thinking"):
+                report_progress("thinking")
+            elif block.get("type") == "text" or (block.get("type") == "tool_use" and block.get("name") == "StructuredOutput"):
+                report_progress("generating")
+        elif raw.get("type") == "content_block_delta" and isinstance(raw.get("delta"), dict):
+            if raw["delta"].get("type") == "thinking_delta":
+                report_progress("thinking")
+            elif raw["delta"].get("type") == "text_delta":
+                report_progress("generating")
+        elif raw.get("type") == "content_block_stop":
+            report_progress("waiting")
+
+
+def _read_cli_output(process, stderr, timeout, cancellation, event_provider):
+    output = bytearray()
+    pending = bytearray()
+    limit = MAX_STREAM_BYTES if event_provider else MAX_OUTPUT_BYTES
+    deadline = time.monotonic() + timeout
+    with process.stdout as stdout, selectors.DefaultSelector() as reader:
+        reader.register(stdout, selectors.EVENT_READ)
+        while True:
+            cancellation.check()
+            if os.fstat(stderr.fileno()).st_size > MAX_OUTPUT_BYTES:
+                raise BackendError("命令行模型的输出过长，已停止本轮；请缩小讲解范围后重试。")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BackendError(TIMEOUT_MESSAGE)
+            interval = min(remaining, 0.1)
+            if reader.get_map():
+                if reader.select(interval):
+                    chunk = os.read(stdout.fileno(), min(65_536, limit + 1 - len(output)))
+                    if chunk:
+                        output.extend(chunk)
+                        if len(output) > limit:
+                            raise BackendError("命令行模型的输出过长，已停止本轮；请缩小讲解范围后重试。")
+                        if event_provider:
+                            for line in _complete_lines(pending, chunk):
+                                _report_cli_event(event_provider, line)
+                        continue
+                    reader.unregister(stdout)
+            else:
+                try:
+                    process.wait(timeout=interval)
+                except subprocess.TimeoutExpired:
+                    continue
+            if process.poll() is not None and (not reader.get_map() or not reader.select(0)):
+                break
+    cancellation.check()
+    if event_provider and pending:
+        _report_cli_event(event_provider, pending)
+    return bytes(output)
+
+
 def _run_cli(command: list[str], prompt: str, cwd: Path, timeout: float) -> bytes:
     if os.name != "posix":
         # Windows requires a Job Object for reliable descendant cleanup.
@@ -249,37 +411,42 @@ def _run_cli(command: list[str], prompt: str, cwd: Path, timeout: float) -> byte
     process = None
     cancellation = getattr(_TASK_CONTEXT, "cancellation", None) or TaskCancellation()
     try:
-        # Files keep both the prompt off argv and response memory bounded.
-        with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        provider = getattr(_TASK_CONTEXT, "provider", None)
+        env_keys = _CLI_ENV_KEYS | _PROVIDER_ENV_KEYS.get(provider, set())
+        with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stderr:
             stdin.write(prompt.encode("utf-8"))
             stdin.seek(0)
             process = cancellation.start_process(
-                command, stdin=stdin, stdout=stdout, stderr=stderr,
+                command, stdin=stdin, stdout=subprocess.PIPE, stderr=stderr,
                 cwd=cwd, shell=False, start_new_session=True,
-                env={key: value for key, value in os.environ.items() if key in _CLI_ENV_KEYS},
+                env={key: value for key, value in os.environ.items() if key in env_keys},
             )
-            deadline = time.monotonic() + timeout
-            while True:
-                cancellation.check()
-                if max(os.fstat(stdout.fileno()).st_size, os.fstat(stderr.fileno()).st_size) > MAX_OUTPUT_BYTES:
-                    raise BackendError("命令行模型的输出过长，已停止本轮；请缩小讲解范围后重试。")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise BackendError(TIMEOUT_MESSAGE)
-                try:
-                    process.wait(timeout=min(remaining, 0.1))
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-            cancellation.check()
+            is_request = "--json-schema" in command or "--output-schema" in command
+            if is_request:
+                report_progress("waiting")
+            streaming = is_request and ("stream-json" in command or "--json" in command)
+            observer = provider if streaming and getattr(_TASK_CONTEXT, "progress", None) else None
+            output = _read_cli_output(process, stderr, timeout, cancellation, observer)
             if process.returncode != 0:
                 stderr.seek(0)
-                stdout.seek(0)
-                raise BackendError(_cli_failure(stderr.read(32_768) + b"\n" + stdout.read(32_768)))
-            stdout.seek(0)
-            output = stdout.read(MAX_OUTPUT_BYTES + 1)
-            if len(output) > MAX_OUTPUT_BYTES:
-                raise BackendError("命令行模型的输出过长，已停止本轮；请缩小讲解范围后重试。")
+                diagnostic = stderr.read(16_384)
+                if is_request:
+                    # Classify only terminal error envelopes. Ordinary generated
+                    # content can contain unrelated diagnostic words/numbers.
+                    candidates = reversed(output[-65_536:].splitlines()) if streaming else (output,)
+                    for line in candidates:
+                        try:
+                            event = _json_object(line)
+                        except BackendError:
+                            continue
+                        if event.get("type") in ("error", "turn.failed") or event.get("is_error"):
+                            details = _cli_error_diagnostic(event).strip()
+                            if details:
+                                diagnostic = details
+                            break
+                else:
+                    diagnostic += b"\n" + output[-48_000:]
+                raise BackendError(_cli_failure(diagnostic))
             return output
     except (OSError, ValueError, UnicodeError):
         cancellation.check()
@@ -306,13 +473,19 @@ class CLIBackend:
 
     def _run_cli(self, command, prompt, cwd, timeout):
         with _backend_scope(self):
-            return _run_cli(command, prompt, cwd, timeout)
+            previous = getattr(_TASK_CONTEXT, "provider", None)
+            _TASK_CONTEXT.provider = self.name
+            try:
+                return _run_cli(command, prompt, cwd, timeout)
+            finally:
+                _TASK_CONTEXT.provider = previous
 
     def generate(self, prompt: str, schema: dict) -> dict:
         with _backend_scope(self):
             return self._generate(prompt, schema)
 
     def _generate(self, prompt: str, schema: dict) -> dict:
+        report_progress("starting")
         _check_input(prompt, schema)
         executable = shutil.which(self.settings.executable)
         if not executable:
@@ -329,13 +502,16 @@ class CLIBackend:
                     if remaining <= 0:
                         raise BackendError(TIMEOUT_MESSAGE)
                     return self._run_cli([executable, *arguments], "", cwd, min(10, remaining))
+                claude_stream = False
                 if self.name == "claude":
                     help_text = probe(["--help"])
                     required = (b"--tools", b"--safe-mode", b"--strict-mcp-config", b"--json-schema",
                                 b"--disable-slash-commands", b"--no-session-persistence", b"--effort")
                     if not all(flag in help_text for flag in required):
                         raise BackendError("Claude Code 版本太旧，缺少所需的隔离或推理强度参数；请更新后重试。")
-                    command = self._claude_command(executable, schema)
+                    claude_stream = bool(getattr(_TASK_CONTEXT, "progress", None)) and all(
+                        flag in help_text for flag in (b"stream-json", b"--verbose", b"--include-partial-messages"))
+                    command = self._claude_command(executable, schema, streaming=claude_stream)
                 else:
                     help_text = probe(["exec", "--help"])
                     required = (b"--ignore-user-config", b"--ignore-rules", b"--ephemeral", b"--output-schema")
@@ -360,17 +536,20 @@ class CLIBackend:
                 if remaining <= 0:
                     raise BackendError(TIMEOUT_MESSAGE)
                 output = self._run_cli(command, prompt, cwd, remaining)
-                return self._parse_output(output)
+                report_progress("validating")
+                return self._parse_output(output, claude_stream=claude_stream)
         except OSError:
             raise BackendError("无法创建模型的临时工作目录，请检查本机磁盘空间和临时目录权限。") from None
 
     @staticmethod
-    def _claude_command(executable: str, schema: dict) -> list[str]:
+    def _claude_command(executable: str, schema: dict, streaming=False) -> list[str]:
         # Safe mode disables executable customizations while preserving Claude's
         # existing authentication/model setup. An empty --setting-sources also
         # removes apiKeyHelper and incorrectly makes an authenticated CLI fail.
         return [
-            executable, "--print", "--output-format", "json", "--json-schema", json.dumps(schema),
+            executable, "--print", "--output-format", "stream-json" if streaming else "json",
+            *(["--verbose", "--include-partial-messages"] if streaming else []),
+            "--json-schema", json.dumps(schema),
             "--tools", "", "--safe-mode", "--disable-slash-commands", "--no-session-persistence",
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
             "--permission-mode", "dontAsk", "--no-chrome",
@@ -407,11 +586,23 @@ class CLIBackend:
             command.extend(["-c", f"{key}={value}"])
         return command
 
-    def _parse_output(self, output: bytes) -> dict:
+    def _parse_output(self, output: bytes, claude_stream=False) -> dict:
         if self.name == "claude":
-            response = _json_object(output)
+            if claude_stream:
+                response = None
+                for line in output.splitlines():
+                    if line.strip():
+                        event = _json_object(line)
+                        if event.get("type") == "result":
+                            if len(line) > MAX_OUTPUT_BYTES:
+                                raise BackendError("Claude Code 返回的结构化结果过长，请缩小讲解范围后重试。")
+                            response = event
+                if response is None:
+                    raise BackendError("Claude Code 未返回完整的结构化讲解，请重试或更换模型。")
+            else:
+                response = _json_object(output)
             if response.get("is_error") or response.get("subtype", "success") != "success":
-                raise BackendError(_cli_failure(json.dumps(response), "Claude Code"))
+                raise BackendError(_cli_failure(_cli_error_diagnostic(response), "Claude Code"))
             result = response.get("structured_output")
             if isinstance(result, dict):
                 return result
@@ -426,7 +617,7 @@ class CLIBackend:
                     continue
                 event = _json_object(line)
                 if event.get("type") in ("error", "turn.failed"):
-                    raise BackendError(_cli_failure(json.dumps(event), "Codex"))
+                    raise BackendError(_cli_failure(_cli_error_diagnostic(event), "Codex"))
                 if event.get("type") == "turn.completed":
                     completed = True
                 item = event.get("item", {})
@@ -437,6 +628,8 @@ class CLIBackend:
             raise BackendError("Codex 返回的事件格式不正确，请更新后重试或更换模型。") from None
         if result is None or not completed:
             raise BackendError("Codex 未返回完整的结构化讲解，请重试或更换模型。")
+        if len(result.encode("utf-8", errors="surrogatepass")) > MAX_OUTPUT_BYTES:
+            raise BackendError("Codex 返回的结构化结果过长，请缩小讲解范围后重试。")
         return _json_object(result)
 
 
@@ -599,6 +792,7 @@ class APIBackend:
             return self._generate(prompt, schema, cancellation)
 
     def _generate(self, prompt: str, schema: dict, cancellation: TaskCancellation) -> dict:
+        report_progress("starting")
         _check_input(prompt, schema)
         settings = self.settings
         if not settings.base_url or not settings.model or not (settings.api_key or is_loopback_url(settings.base_url)):
@@ -614,37 +808,58 @@ class APIBackend:
             ],
             "response_format": response_format,
             "reasoning_effort": FIXED_REASONING_EFFORT,
-            "stream": False,
+            "stream": bool(getattr(_TASK_CONTEXT, "progress", None)),
         }
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if settings.api_key:
             headers["Authorization"] = "Bearer " + settings.api_key
         endpoint = settings.base_url.rstrip("/") + "/chat/completions"
-        req = request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         deadline = time.monotonic() + self.config.timeout_seconds
-        for attempt in range(self.config.max_retries + 1):
+        attempt = 0
+        while True:
             cancellation.check()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise BackendError(TIMEOUT_MESSAGE)
+            headers["Accept"] = "text/event-stream, application/json" if payload["stream"] else "application/json"
+            req = request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
             try:
+                report_progress("waiting")
                 with self.opener.open(req, timeout=remaining) as response:
                     cancellation.register(response, lambda: _shutdown_response(response))
                     with self._response_lock:
                         self._responses.add(response)
                     try:
+                        response_type = getattr(response, "headers", {}).get("Content-Type", "").split(";")[0].strip().lower()
+                        if response_type == "text/event-stream":
+                            try:
+                                content = self._stream_content(self._response_chunks(response, deadline, MAX_STREAM_BYTES))
+                            except (OSError, http.client.HTTPException) as exc:
+                                cancellation.check()
+                                message = TIMEOUT_MESSAGE if isinstance(exc, TimeoutError) else "模型 API 的响应流已中断，请重试。"
+                                raise BackendError(message) from None
+                            cancellation.check()
+                            report_progress("validating")
+                            return _json_object(content)
                         output = self._read_response(response, deadline)
                     finally:
                         cancellation.discard(response)
                         with self._response_lock:
                             self._responses.discard(response)
                 cancellation.check()
+                report_progress("validating")
                 return self._parse_response(_json_object(output))
             except error.HTTPError as exc:
                 code = exc.code
-                cancellation.discard(exc.fp)
-                exc.close()
-                cancellation.check()
+                try:
+                    unsupported = payload["stream"] and code in (400, 422) and self._stream_unsupported(exc, deadline)
+                finally:
+                    cancellation.discard(exc.fp)
+                    exc.close()
+                    cancellation.check()
+                if unsupported:
+                    payload["stream"] = False
+                    continue
                 retryable = code in (408, 429) or 500 <= code <= 599
                 message = _api_failure(code)
             except (error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
@@ -659,12 +874,43 @@ class APIBackend:
             if not retryable or attempt >= self.config.max_retries:
                 raise BackendError(message) from None
             delay = min(0.25 * (2 ** attempt), max(0, deadline - time.monotonic()))
+            attempt += 1
             cancellation.event.wait(delay)
-        raise BackendError("模型 API 请求失败，请稍后重试或更换后端。")
+
+    @classmethod
+    def _stream_unsupported(cls, response, deadline):
+        # Compatibility fallback only on an explicit refusal of the stream
+        # option. Never repeat a generation that started delivering events.
+        try:
+            details = _json_object(b"".join(cls._response_chunks(response.fp, deadline, 8192))).get("error")
+        except TimeoutError:
+            raise BackendError(TIMEOUT_MESSAGE) from None
+        except (OSError, BackendError, http.client.HTTPException):
+            if time.monotonic() >= deadline:
+                raise BackendError(TIMEOUT_MESSAGE) from None
+            return False
+        if not isinstance(details, dict):
+            return False
+        message = details.get("message")
+        if details.get("param") == "stream":
+            return True
+        if not isinstance(message, str):
+            return False
+        # Match an explicit statement about the stream option. In particular,
+        # an "upstream model not supported" error is unrelated to streaming.
+        return bool(re.search(
+            r"""\bstream(?:ing)?\b["'`]?(?:\s+(?:option|mode|parameter|responses?))?\s+"""
+            r"(?:(?:is|are)\s+)?(?:not supported|unsupported|not allowed|must be (?:set to )?false)\b"
+            r"""|\b(?:does not support|unsupported(?: parameter:?| option:?)?)\s+["'`]?stream(?:ing)?\b""",
+            message, re.IGNORECASE,
+        ))
 
     @staticmethod
     def _read_response(response, deadline: float) -> bytes:
-        chunks = []
+        return b"".join(APIBackend._response_chunks(response, deadline, MAX_OUTPUT_BYTES))
+
+    @staticmethod
+    def _response_chunks(response, deadline, limit):
         length = 0
         # HTTPResponse.read1 returns after one underlying read, allowing a
         # deadline check even when a peer slowly trickles out response bytes.
@@ -679,13 +925,84 @@ class APIBackend:
             sock = getattr(raw, "_sock", None)
             if sock is not None:
                 sock.settimeout(remaining)
-            chunk = read(min(65_536, MAX_OUTPUT_BYTES + 1 - length))
+            chunk = read(min(65_536, limit + 1 - length))
             if not chunk:
-                return b"".join(chunks)
+                return
             length += len(chunk)
-            if length > MAX_OUTPUT_BYTES:
+            if length > limit:
                 raise BackendError("API 返回的内容过长，已停止本轮；请缩小讲解范围后重试。")
-            chunks.append(chunk)
+            yield chunk
+
+    @staticmethod
+    def _sse_data(chunks):
+        pending = bytearray()
+        fields = []
+        for chunk in chunks:
+            for line in _complete_lines(pending, chunk):
+                line = line.removesuffix(b"\r")
+                if not line and fields:
+                    yield b"\n".join(fields)
+                    fields.clear()
+                elif line.startswith(b"data:"):
+                    fields.append(line[5:].removeprefix(b" "))
+
+    @classmethod
+    def _stream_content(cls, chunks):
+        parts = []
+        output_size = 0
+        finished = False
+        for data in cls._sse_data(chunks):
+            if data.strip() == b"[DONE]":
+                break
+            event = _json_object(data)
+            choices = event.get("choices")
+            if "error" in event or not isinstance(choices, list):
+                raise BackendError("模型 API 返回的响应流不完整，请重试或检查 API 兼容性。")
+            for choice in choices:
+                if not isinstance(choice, dict) or choice.get("index", 0) != 0:
+                    continue
+                if finished:
+                    raise BackendError("模型 API 在结束后返回了额外内容，请检查 API 兼容性。")
+                delta = choice.get("delta")
+                if not isinstance(delta, dict):
+                    raise BackendError("模型 API 返回的流事件格式不正确，请检查 API 兼容性。")
+                if delta.get("refusal") or choice.get("finish_reason") not in (None, "stop"):
+                    raise BackendError("模型 API 未完成可用的讲解，请重试或更换模型。")
+                if any(isinstance(delta.get(key), str) and delta[key] for key in ("reasoning_content", "reasoning")):
+                    report_progress("thinking")
+                content = delta.get("content")
+                if content is not None:
+                    content = cls._answer_text(content)
+                if content:
+                    report_progress("generating")
+                    output_size += len(content.encode("utf-8"))
+                    if output_size > MAX_OUTPUT_BYTES:
+                        raise BackendError("API 返回的内容过长，已停止本轮；请缩小讲解范围后重试。")
+                    parts.append(content)
+                if choice.get("finish_reason") == "stop":
+                    finished = True
+        if not finished:
+            raise BackendError("模型 API 未返回完整的讲解，请重试或更换模型。")
+        return "".join(parts)
+
+    @staticmethod
+    def _answer_text(content):
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            texts = []
+            for part in content:
+                if not isinstance(part, dict):
+                    break
+                if part.get("type") == "refusal":
+                    raise BackendError("模型 API 未完成可用的讲解，请重试或更换模型。")
+                if part.get("type") == "text":
+                    if not isinstance(part.get("text"), str):
+                        break
+                    texts.append(part["text"])
+            else:
+                return "".join(texts)
+        raise BackendError("模型 API 未返回 JSON 文本，请检查响应格式配置或更换模型。")
 
     @staticmethod
     def _parse_response(response: dict) -> dict:
@@ -694,12 +1011,7 @@ class APIBackend:
             message = choice["message"]
             if message.get("refusal") or choice.get("finish_reason") not in (None, "stop"):
                 raise BackendError("模型 API 未完成可用的讲解，请重试或更换模型。")
-            content = message["content"]
-            if isinstance(content, list):
-                content = "".join(part["text"] for part in content if part.get("type") == "text")
-            if not isinstance(content, str):
-                raise BackendError("模型 API 未返回 JSON 文本，请检查响应格式配置或更换模型。")
-            return _json_object(content)
+            return _json_object(APIBackend._answer_text(message["content"]))
         except (KeyError, IndexError, TypeError, AttributeError):
             raise BackendError("模型 API 返回的响应结构不正确，请检查 API 是否兼容或更换后端。") from None
 

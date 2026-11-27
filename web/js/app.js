@@ -4,7 +4,8 @@
 import { createApi } from './api.js';
 import { createPaperView } from './paper.js';
 import { explanationCard, pendingCard, errorCard, noteCard, questionCard, setReceiptWarning } from './cards.js';
-import { createManager, backendLabel, chosenModel } from './manage.js';
+import { createManager, chosenModel } from './manage.js';
+import { backendLabel, startTaskProgress } from './task-progress.js';
 import { createReadingContext } from './reading-context.js';
 import { createRecord } from './record.js';
 import { createLayout } from './layout.js';
@@ -521,16 +522,9 @@ async function requestExplanation(request, questionInfo, restoreInput) {
   const pending = pendingCard();
   els.cards.append(pending);
   pending.scrollIntoView({ block: 'end', behavior: 'smooth' });
-  // 真实模型讲一轮可能要一两分钟。显示已经等了多久，让读者知道它还在进行。
-  const startedAt = Date.now();
-  let phase = '正在准备这一轮讲解…';
-  const showProgress = () => {
-    const seconds = Math.round((Date.now() - startedAt) / 1000);
-    const text = seconds >= 5 ? `${phase}（已等 ${seconds} 秒）` : phase;
-    setStatus(text);
-    pending.querySelector('.pending-text').textContent = text;
-  };
-  const ticker = setInterval(showProgress, 1000);
+  const progress = startTaskProgress(pending.querySelector('.pending-text'), '正在准备这一轮讲解…', {
+    live: state.api.mode === 'live', mirror: els.status,
+  });
   // 停止：只对后端支持的情况显示按钮，拿到任务编号后才能点。
   const stopBtn = pending.querySelector('.pending-stop');
   let stopped = false;
@@ -542,6 +536,7 @@ async function requestExplanation(request, questionInfo, restoreInput) {
       stopped = true;
       stopBtn.disabled = true;
       stopBtn.textContent = '正在停止…';
+      progress.setActivity('正在停止这一轮…');
       try {
         await state.api.cancelTask(task);
       } catch (error) {
@@ -549,16 +544,15 @@ async function requestExplanation(request, questionInfo, restoreInput) {
         stopped = false;
         stopBtn.disabled = false;
         stopBtn.textContent = '停止这一轮';
-        phase = error.message || '没能停止，可以再点一次。';
-        showProgress();
+        if (pending.isConnected) progress.setActivity(error.message || '没能停止，可以再点一次。');
       }
     });
   };
   try {
-    const explanation = await state.api.explain(state.paper, request, (text) => {
-      phase = text;
-      showProgress();
-    }, onTask);
+    const explanation = await state.api.explain(state.paper, request,
+      (text) => { if (!stopped) progress.setStage(text); }, onTask,
+      (text, reported) => { if (!stopped) progress.setActivity(text, reported); });
+    progress.finish();
     forgetTask();
     pending.remove();
     const live = state.api.mode === 'live';
@@ -572,6 +566,8 @@ async function requestExplanation(request, questionInfo, restoreInput) {
   } catch (error) {
     // 后端明确说这一轮结束了，才忘掉任务编号；断开时它可能还在生成。
     if (error.kind === 'model') forgetTask();
+    const detail = !stopped && error.kind === 'model' && state.api.mode === 'live' ? progress.failureDetail() : '';
+    progress.finish();
     pending.remove();
     // 提问的那一轮没讲成时，后端一般已经把问题留下了；没留下才把输入放回去，不让问题丢掉。
     const queued = request.mode === 'ask' && await refreshPending();
@@ -584,13 +580,12 @@ async function requestExplanation(request, questionInfo, restoreInput) {
       card.classList.add('card-stopped');
     } else {
       const failure = describeFailure(error);
-      card = errorCard(failure.message, failure.action);
+      card = errorCard(failure.message, failure.action, detail);
     }
     els.cards.append(card);
     card.scrollIntoView({ block: 'end', behavior: 'smooth' });
     setStatus('');
   } finally {
-    clearInterval(ticker);
     setBusy(false);
   }
 }
