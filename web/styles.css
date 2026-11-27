@@ -590,3 +590,6 @@ ul.field-list { list-style: none; padding-left: 0; }
 button.equation-jump { margin: 0; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
 button.equation-jump:hover { color: var(--navy); text-decoration-style: solid; }
 button.equation-jump:focus-visible { outline: 2px solid var(--navy); outline-offset: 2px; }
+
+/* 讲解文字里的行间公式（$$…$$ 或 \[…\]）：放在段落里时独占一行，太宽可以横向滚动 */
+span.math-display { display: block; margin: 6px 0; text-align: center; overflow-x: auto; overflow-y: hidden; }

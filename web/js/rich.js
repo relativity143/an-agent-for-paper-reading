@@ -17,18 +17,29 @@ function inlineMarkdown(escaped) {
     .replaceAll(MARK_CLOSE, '</mark>');
 }
 
-function mathSpan(tex, display) {
-  const tag = display ? 'div' : 'span';
+// inline 为真时即使是行间公式也用 span（放在 <p> 里面不能用 div），靠样式独占一行。
+function mathSpan(tex, display, inline = false) {
+  const tag = display && !inline ? 'div' : 'span';
   return `<${tag} class="math${display ? ' math-display' : ''}" data-tex="${escapeHtml(tex)}">${escapeHtml(tex)}</${tag}>`;
+}
+
+// 模型写公式的四种分隔符：行间 $$…$$ 和 \[…\]，行内 \(…\) 和 $…$。
+// 提示里没有规定用哪种，模型两种写法都会用，这里都认。
+const MATH = /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$[^$\n]+\$)/g;
+
+function mathPart(part) {
+  if (part.length > 4 && part.startsWith('$$') && part.endsWith('$$')) return [part.slice(2, -2), true];
+  if (part.length > 4 && part.startsWith('\\[') && part.endsWith('\\]')) return [part.slice(2, -2), true];
+  if (part.length > 4 && part.startsWith('\\(') && part.endsWith('\\)')) return [part.slice(2, -2), false];
+  if (part.length > 2 && part.startsWith('$') && part.endsWith('$')) return [part.slice(1, -1), false];
+  return null;
 }
 
 // 行内文字：公式原样保留给 KaTeX，其余部分转义后处理标记。
 export function renderInline(text) {
-  const parts = String(text).split(/(\$[^$\n]+\$)/g);
-  return parts.map((part) => {
-    if (part.length > 2 && part.startsWith('$') && part.endsWith('$')) {
-      return mathSpan(part.slice(1, -1), false);
-    }
+  return String(text).split(MATH).map((part) => {
+    const math = mathPart(part);
+    if (math && math[0].trim()) return mathSpan(math[0].trim(), math[1], true);
     return inlineMarkdown(escapeHtml(part));
   }).join('');
 }
