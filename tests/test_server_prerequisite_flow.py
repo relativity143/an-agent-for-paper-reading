@@ -95,7 +95,7 @@ class PrerequisiteFlowTests(unittest.TestCase):
         pdf.write_bytes(b"%PDF- synthetic version one")
         response = requirements()
         response["items"][0]["where"] = {"ids": [], "page": 2, "quote": "A parameter x."}
-        with patch("server.service.extract_pdf", return_value=("[Page 2] A parameter x.", 2)) as extract:
+        with patch("server.service._extract_pdf_pages", return_value=["Original first page.", "A parameter x."]) as extract:
             self.assertEqual(self.prepare(response)[1], "result")
             extract.assert_called_once_with(pdf)
         material = json.loads(self.backend.prompts[0].split("本轮材料（JSON 数据）：\n")[1])

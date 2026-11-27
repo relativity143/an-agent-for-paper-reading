@@ -6,7 +6,7 @@ Passing validation establishes provenance/shape, not scientific truth.
 """
 
 from copy import deepcopy
-import json
+from .paper_material import format_material
 import re
 
 from .schema import (
@@ -449,8 +449,7 @@ evidence 仅最后一段非空，逐条列 claim/support/strength/limits，连�
 }
 
 
-def prompt(kind, material):
+def prompt(kind, material, *, equations=None):
     """Build a prompt solely from the caller's bounded, paper-local material."""
     schema(kind)  # Fail early on unknown modes.
-    return (_COMMON + _INSTRUCTIONS[kind] + "本轮材料（JSON 数据）：\n"
-            + json.dumps(material, ensure_ascii=False))
+    return _COMMON + _INSTRUCTIONS[kind] + format_material(material, equations)

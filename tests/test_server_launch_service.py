@@ -49,7 +49,7 @@ class LaunchServiceTests(unittest.TestCase):
 
     def test_settings_public_view_and_unknown_config_fields(self):
         info = self.app.settings()
-        self.assertEqual(set(info), {"backend", "backends", "api", "timeout_seconds"})
+        self.assertEqual(set(info), {"backend", "backends", "api", "timeout_seconds", "pdf_equations"})
         self.assertEqual(info["backend"], "claude")
         self.assertTrue(info["api"]["key_configured"])
         self.assertNotIn("SECRET_TEST_KEY", json.dumps(info))
@@ -97,6 +97,26 @@ class LaunchServiceTests(unittest.TestCase):
             self.app.update_settings({"backend": "claude"})
         self.assertEqual(core.read_json(self.home / "config.json"), {"backend": "claude"})
 
+    def test_transcription_toggle_preserves_live_adapter_and_external_edits(self):
+        path = self.home / "config.json"
+        edited = {**self.config, "backend": "codex", "timeout_seconds": 30}
+        core.write_json(path, edited)
+        with patch("server.service.create_backend", side_effect=AssertionError("unexpected switch")):
+            result = self.app.update_settings({"pdf_equations": False})
+        self.assertIs(self.app.backend, self.backend)
+        self.assertEqual(result, self.app.settings())
+        self.assertEqual(result["backend"], "claude")
+        self.assertEqual(result["timeout_seconds"], self.app.config.timeout_seconds)
+        self.assertIs(self.app.config.pdf_equations, False)
+        self.assertEqual(core.read_json(path), {**edited, "pdf_equations": False})
+
+        before = path.read_bytes()
+        with patch("server.settings.os.replace", side_effect=OSError("offline write failure")), \
+                self.assertRaises(ValueError):
+            self.app.update_settings({"pdf_equations": True})
+        self.assertEqual(path.read_bytes(), before)
+        self.assertIs(self.app.config.pdf_equations, False)
+
     def test_switch_during_generation_rejected_without_config_write(self):
         entered, release = threading.Event(), threading.Event()
         def generate(prompt, schema):
@@ -110,6 +130,8 @@ class LaunchServiceTests(unittest.TestCase):
         try:
             with self.assertRaises(RuntimeError):
                 self.app.update_settings({"backend": "api"})
+            with self.assertRaises(RuntimeError):
+                self.app.update_settings({"pdf_equations": False})
             self.assertEqual((self.home / "config.json").read_bytes(), before)
         finally:
             release.set()
@@ -201,7 +223,7 @@ class LaunchServiceTests(unittest.TestCase):
         core.write_json(self.path / "paper.json", data)
         (self.path / "paper.pdf").write_bytes(b"%PDF- synthetic text extraction fixture")
         self.assertIsNone(self.app.metadata(PAPER)["source_url"])
-        with patch("server.service.extract_pdf", return_value=("[PDF 第 1 页] source text", 1)):
+        with patch("server.service._extract_pdf_pages", return_value=["source text"]):
             prompt, _ = self.app._prompt(self.path, data, {"mode": "continue"}, {"explanations": []}, "overview",
                                          reading_context="从基础讲起。")
         self.assertNotIn("file:///", prompt)

@@ -38,6 +38,12 @@ def validate_timeout(value: object) -> int:
     return value
 
 
+def validate_pdf_equations(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError("PDF 公式转写设置须为布尔值 true 或 false。")
+    return value
+
+
 @dataclass(frozen=True)
 class CLIConfig:
     executable: str
@@ -62,6 +68,7 @@ class Config:
     claude: CLIConfig = field(default_factory=lambda: CLIConfig("claude", model_suggestions=DEFAULT_MODEL_SUGGESTIONS["claude"]))
     codex: CLIConfig = field(default_factory=lambda: CLIConfig("codex", model_suggestions=DEFAULT_MODEL_SUGGESTIONS["codex"]))
     api: APIConfig = field(default_factory=APIConfig)
+    pdf_equations: bool = True
 
 
 def is_loopback_url(value: str) -> bool:
@@ -184,6 +191,7 @@ def config_from_data(home: Path, raw: dict) -> Config:
         claude=_cli(raw.get("claude", {}), "claude"),
         codex=_cli(raw.get("codex", {}), "codex"),
         api=_api(raw.get("api", {})),
+        pdf_equations=validate_pdf_equations(raw.get("pdf_equations", True)),
     )
 
 

@@ -90,8 +90,8 @@ M5 在 `explain` 增加 `recap/deep/position/next_reading`，健康检查用 `fe
 
 ## 设置、列表、提问与上传
 
-- `GET /api/settings` 返回后端状态、`timeout_seconds`、Claude/Codex 的 `model/model_suggestions` 及 API 的 `base_url/model/key_configured`，不返回密钥、配置路径或 CLI 路径；`authenticated` 始终是 `null`。仅做本机安装/配置检查，不请求模型检查登录。所选模型和时限反映当前实际生效值。
-- `PUT /api/settings` 接受 `backend/model/timeout_seconds` 的非空组合，例如 `{"backend":"codex","model":null,"timeout_seconds":450}`。不带 backend 时针对当前后端；API 不接受 model 字段。多余字段、非法模型名/时限或不可用后端返回 400；生成中返回 409，需完成或停止后再改。成功后 health 和下一轮讲解同步生效；原子保存保留其他配置及扩展字段，非法原文件不改写。
+- `GET /api/settings` 返回后端状态、`timeout_seconds`、`pdf_equations`、Claude/Codex 的 `model/model_suggestions` 及 API 的 `base_url/model/key_configured`，不返回密钥、配置路径或 CLI 路径；`authenticated` 始终是 `null`。仅做本机安装/配置检查，不请求模型检查登录。所选模型和时限反映当前实际生效值。
+- `PUT /api/settings` 接受 `backend/model/timeout_seconds/pdf_equations` 的非空组合，例如 `{"backend":"codex","model":null,"timeout_seconds":450}`。不带 backend 时针对当前后端；API 不接受 model 字段。多余字段、非法模型名/时限或不可用后端返回 400；生成中返回 409，需完成或停止后再改。成功后 health 和下一轮讲解同步生效；原子保存保留其他配置及扩展字段，非法原文件不改写。
 - `GET /api/papers` 返回 `{papers:[...]}`，每项含 `paper/title/authors/source/explanations/last_read`。`explanations` 是可恢复的讲解对象数，可能包含尚未显示的结果。`last_read` 只在显示回执时更新，生成不算阅读；重复回执只更新时间，不重复日志或概念状态。最近显示的在前，未读的在后；损坏缓存跳过。
 - 讲解新增服务填写的 `asked`：含 `quote/question/where/page`，缺项为 `null`。非提问触发和导读为 `null`；导读前排队的问题记在之后回答它的讲解上。旧对象读回时补 `null`，不迁移原文件。该字段不进入模型输出 schema，也不把历史中的字段包装重新发给模型。
 - `GET /api/papers/<paper>` 元数据带 `pending`：无待答问题时为 null，否则是同样四项的提问对象；取消生成不丢掉已排队的问题。回答保存后清空并转到讲解的 asked。历史接口仍返回数组，刷新时同时读取元数据恢复待答卡片。
@@ -116,7 +116,7 @@ M5 在 `explain` 增加 `recap/deep/position/next_reading`，健康检查用 `fe
 
 - 已实现 M1、M2、M3 与 M5 后端；M3 完成网页联调，M5 完成离线服务/HTTP 验证，网页阶段仍待 Claude 联调。结构校验不能证明物理正确，也不能证明补基础的教学顺序真的合格。
 - HTML 正文上限为 160,000 字符；PDF 先清理版面空白，保留换行、页序和两种语言，允许中英对照正文超过 160,000 字符。所有入口仍要求完整提示（论文、讲解说明、历史及修复内容）不超过 260,000 字符。超过上限会报告实际长度，不截断全文；PDF 可保留对照排版，将需要阅读的页另存为较短的文件。模型自身的上下文限制可能更小。
-- HTML 返回正文、公式和图表标题，图片尚未交给模型。PDF 需要本机 `pdftotext` 或可选 `pypdf`，按页抽取文字。扫描件、空白/图像页及无法可靠抽取的文档会报错；不支持 OCR、图像理解或保证数学符号无损。
+- HTML 返回正文、公式和图表标题，图片尚未交给模型。PDF 通过 `pdftotext` 或可选的 `pypdf` 逐页抽取文字。默认还通过 `pdftoppm` 和当前模型转写行间公式，分批缓存 LaTeX。可以用 `PUT /api/settings` 提交 `{"pdf_equations":false}` 关闭图片发送。扫描件、空白/图像页及无法可靠抽取的文档会报错；图片识别仅用于行间公式，含混的公式仍需对照原图。
 - 本轮不启用外部检索工具。来源链接限定为给定论文及其参考文献中已有的链接；一般背景说明需明确未检索核验。链接存在和结构有效不能替代逐条证据核查。
 - 模型输出结构不合格时只修正一次；API 暂时性网络错误另按配置最多重试两次。不会无限重试或保存残缺对象。
 - SSE 任务保留最多约 128 项，重启后恢复持久化讲解而不是旧任务连接。每篇同时一项生成，全局最多四项等待或执行。

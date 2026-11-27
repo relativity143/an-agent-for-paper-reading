@@ -1,6 +1,7 @@
 """Safe settings views and atomic, local-only model settings changes."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,20 @@ from urllib.parse import unquote, urlsplit
 
 from .backends import backend_summary
 from .config import (Config, ConfigError, config_from_data, read_config,
-                     validate_cli_model, validate_timeout)
+                     validate_cli_model, validate_pdf_equations, validate_timeout)
 
 
-def public_settings(config: Config, selected: str | None = None) -> dict:
+def public_settings(config: Config, selected: str | None = None, *, running: Config | None = None) -> dict:
     """Expose only the agreed public fields; never serialize Config itself."""
+    if running is not None:
+        # Show the settings in use, while allowing suggestions to be edited locally.
+        selected = running.backend
+        config = replace(config, timeout_seconds=running.timeout_seconds, pdf_equations=running.pdf_equations)
+        if selected in {"claude", "codex"}:
+            cli = replace(getattr(config, selected), model=getattr(running, selected).model)
+            config = replace(config, **{selected: cli})
+        elif selected == "api":
+            config = replace(config, api=running.api)
     summary = backend_summary(config)
     for backend in summary["backends"]:
         if backend["name"] in ("claude", "codex"):
@@ -29,6 +39,7 @@ def public_settings(config: Config, selected: str | None = None) -> dict:
         "backend": config.backend if selected is None else selected,
         "backends": summary["backends"],
         "timeout_seconds": config.timeout_seconds,
+        "pdf_equations": config.pdf_equations,
         "api": {"base_url": _public_api_text(config.api.base_url, config.api.api_key),
                 "model": _public_api_text(config.api.model, config.api.api_key),
                 "key_configured": bool(config.api.api_key)},
@@ -113,14 +124,15 @@ def _atomic_write(home: Path, raw: dict) -> None:
 def prepare_settings_change(home: Path, changes: dict, current_backend: str | None = None):
     """Yield a candidate under lock; persist only if runtime preparation succeeds.
 
-    Build the replacement backend inside this context, then publish it only
-    after the context exits successfully. No model process or request is run.
+    Prepare any replacement backend inside this context, then publish it only
+    after the context exits successfully. A transcription-only change leaves
+    the persisted backend untouched and needs no installed model adapter.
     An omitted backend targets the currently running backend, including when a
     reader has independently edited the file since the application started.
     """
     if (not isinstance(changes, dict) or not changes
-            or set(changes) - {"backend", "model", "timeout_seconds"}):
-        raise ConfigError("请至少填写后端、模型或讲解时限之一；不接受其他设置项。")
+            or set(changes) - {"backend", "model", "timeout_seconds", "pdf_equations"}):
+        raise ConfigError("请至少填写后端、模型、讲解时限或 PDF 公式转写开关之一。")
     changes = dict(changes)
     if "backend" in changes and changes["backend"] not in ("claude", "codex", "api"):
         raise ConfigError("请选择 Claude、Codex 或 API 后端。")
@@ -130,6 +142,8 @@ def prepare_settings_change(home: Path, changes: dict, current_backend: str | No
         validate_cli_model(changes["model"])
     if "timeout_seconds" in changes:
         validate_timeout(changes["timeout_seconds"])
+    if "pdf_equations" in changes:
+        validate_pdf_equations(changes["pdf_equations"])
     home = Path(home).expanduser().resolve()
     with _config_lock(home):
         try:
@@ -138,7 +152,8 @@ def prepare_settings_change(home: Path, changes: dict, current_backend: str | No
             existing = config_from_data(home, raw)
         except ConfigError:
             raise ConfigError("本机配置文件内容不合法，请修正后重试。") from None
-        name = changes.get("backend", current_backend if current_backend is not None else existing.backend)
+        equations_only = changes.keys() == {"pdf_equations"}
+        name = existing.backend if equations_only else changes.get("backend", current_backend or existing.backend)
         if name == "api" and "model" in changes:
             raise ConfigError("API 模型请在本机 config.json 中修改，页面仅支持选择 Claude 或 Codex 的模型。")
         updated = dict(raw)
@@ -148,13 +163,16 @@ def prepare_settings_change(home: Path, changes: dict, current_backend: str | No
             updated[name] = {**raw.get(name, {}), "model": changes["model"]}
         if "timeout_seconds" in changes:
             updated["timeout_seconds"] = changes["timeout_seconds"]
+        if "pdf_equations" in changes:
+            updated["pdf_equations"] = changes["pdf_equations"]
         candidate = config_from_data(home, updated)
-        selected = next(item for item in backend_summary(candidate)["backends"] if item["name"] == name)
-        if not selected["available"]:
-            if name == "api":
-                raise ConfigError("API 尚未在本机配置文件中填写完整。")
-            label = "Claude" if name == "claude" else "Codex"
-            raise ConfigError(f"没有找到 {label} 的命令行程序，请先安装后重试。")
+        if not equations_only:
+            selected = next(item for item in backend_summary(candidate)["backends"] if item["name"] == name)
+            if not selected["available"]:
+                if name == "api":
+                    raise ConfigError("API 尚未在本机配置文件中填写完整。")
+                label = "Claude" if name == "claude" else "Codex"
+                raise ConfigError(f"没有找到 {label} 的命令行程序，请先安装后重试。")
         yield candidate
         _atomic_write(home, updated)
 

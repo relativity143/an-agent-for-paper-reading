@@ -78,12 +78,25 @@ class RoundTwoSettingsTests(unittest.TestCase):
 
     def test_backend_and_null_model_and_timeout_commit_together(self):
         self.write({"codex": {"model": "old", "reader_note": "keep"}})
-        candidate = self.change({"backend": "codex", "model": None, "timeout_seconds": 600})
+        candidate = self.change({"backend": "codex", "model": None, "timeout_seconds": 600, "pdf_equations": False})
         self.assertEqual(candidate.backend, "codex")
         self.assertIsNone(candidate.codex.model)
         self.assertEqual(candidate.timeout_seconds, 600)
+        self.assertIs(candidate.pdf_equations, False)
         self.assertEqual(json.loads(self.path.read_text()), {
-            "backend": "codex", "codex": {"model": None, "reader_note": "keep"}, "timeout_seconds": 600})
+            "backend": "codex", "codex": {"model": None, "reader_note": "keep"},
+            "timeout_seconds": 600, "pdf_equations": False})
+
+    def test_equation_transcription_requires_a_json_boolean(self):
+        for value in (None, 0, 1, 1.0, "true", "false", [], {}):
+            with self.subTest(value=value):
+                before = self.write({"pdf_equations": False})
+                with self.assertRaises(ConfigError):
+                    self.change({"pdf_equations": value})
+                self.assertEqual(self.path.read_bytes(), before)
+                self.write({"pdf_equations": value})
+                with self.assertRaises(ConfigError):
+                    load_config(self.home)
 
     def test_running_backend_wins_over_a_manual_file_edit_when_backend_omitted(self):
         self.write({"backend": "codex", "codex": {"model": "keep"}})

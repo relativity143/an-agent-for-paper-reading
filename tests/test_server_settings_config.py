@@ -42,7 +42,8 @@ class SettingsConfigTests(unittest.TestCase):
         with mock.patch.object(backends.subprocess, "Popen", side_effect=AssertionError("model process")), \
                 mock.patch.object(backends.request, "urlopen", side_effect=AssertionError("network request")):
             public = settings.public_settings(load_config(self.home))
-        self.assertEqual(set(public), {"backend", "backends", "api", "timeout_seconds"})
+        self.assertEqual(set(public), {"backend", "backends", "api", "timeout_seconds", "pdf_equations"})
+        self.assertIs(public["pdf_equations"], True)
         self.assertEqual(public["backend"], "api")
         self.assertEqual(public["api"], {"base_url": "https://example.org/v1", "model": "test-model",
                                          "key_configured": True})

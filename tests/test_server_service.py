@@ -265,9 +265,9 @@ class ServiceTests(unittest.TestCase):
         data["source"] = "pdf_only"
         core.write_json(self.path / "paper.json", data)
         (self.path / "paper.pdf").write_bytes(b"%PDF- synthetic test only")
-        self.assertEqual(self.app.content(PAPER), {"pdf": f"/api/papers/{PAPER}/pdf"})
+        self.assertEqual(self.app.content(PAPER), {"pdf": f"/api/papers/{PAPER}/pdf", "equations": []})
         self.assertEqual(self.app.pdf_path(PAPER), self.path / "paper.pdf")
-        with patch("server.service.extract_pdf", side_effect=ValueError("PDF unreadable")):
+        with patch("server.service._extract_pdf_pages", side_effect=ValueError("PDF unreadable")):
             self.assertEqual(self.run_turn()[1], "error")
         self.assertEqual(self.backend.prompts, [])
         with self.assertRaises(ValueError):

@@ -464,7 +464,7 @@ M1 不做：地图、讲过的概念记录区、旁问、反馈按钮的完整�
 
 **没有做的。** 跨论文的积累（在别的论文里讲过的基础）和读者文献库不在这一节里：概念记录现在按论文分开，跨篇怎样沿用要另外定。
 
-### 4.11 PDF 论文的公式转写（2026-11-27，待实现）
+### 4.11 PDF 论文的公式转写（2026-11-27，后端已实现）
 
 任务说明见 [gpt-pdf-equations-handoff.md](gpt-pdf-equations-handoff.md)。
 
@@ -476,8 +476,8 @@ M1 不做：地图、讲过的概念记录区、旁问、反馈按钮的完整�
 
 ```json
 {"equations": [
-  {"page": 3, "label": "1", "latex": "h_c^2(f)=\\frac{4G}{\\pi c^2 f}\\int \\mathrm{d}z\\,\\mathrm{d}M\\,\\mathrm{d}q\\,\\frac{\\mathrm{d}^3\\eta}{\\mathrm{d}z\\,\\mathrm{d}M\\,\\mathrm{d}q}\\frac{\\mathrm{d}E_{\\mathrm{GW}}}{\\mathrm{d}\\ln f_s}",
-   "before": "该背景的频谱由特征应变 hc(f) 描述"}
+  {"page": 8, "label": "1", "latex": "h_c^2(f)=\\frac{4G}{\\pi c^2 f}\\int \\mathrm{d}z\\,\\mathrm{d}M\\,\\mathrm{d}q\\,\\frac{\\mathrm{d}^3\\eta}{\\mathrm{d}z\\,\\mathrm{d}M\\,\\mathrm{d}q}\\frac{\\mathrm{d}E_{\\mathrm{GW}}}{\\mathrm{d}f_s}",
+   "before": "as follows [18, 28]:"}
 ]}
 ```
 

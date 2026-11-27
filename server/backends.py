@@ -6,6 +6,7 @@ owned by the installed CLI. These adapters do not claim an OS sandbox around the
 CLI itself. The API adapter sends no tools and is independent of CLI settings.
 """
 
+import base64
 from contextlib import contextmanager
 import http.client
 import json
@@ -28,6 +29,9 @@ MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 # Streaming protocols repeat envelopes and partial blocks around the answer.
 MAX_STREAM_BYTES = 8 * MAX_OUTPUT_BYTES
 MAX_PROMPT_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_COUNT = 4
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_BATCH_BYTES = 16 * 1024 * 1024
 FIXED_REASONING_EFFORT = "high"
 
 # Both public generate and the global CLI runner retain their test interfaces.
@@ -57,6 +61,29 @@ _PROVIDER_ENV_KEYS = {
 
 class BackendError(RuntimeError):
     """Safe to display: never contains provider output, prompts or credentials."""
+
+
+class UnsupportedImageInput(BackendError):
+    """The selected transport or model explicitly cannot accept images."""
+
+
+class InvalidModelOutput(BackendError):
+    """A completed model answer failed JSON parsing; a schema repair may be attempted."""
+
+
+def _check_image_error(diagnostic):
+    if isinstance(diagnostic, bytes):
+        diagnostic = diagnostic.decode("utf-8", errors="replace")
+    if re.search(
+        r"\b(?:unsupported_image_input|image_input_not_supported|unsupported_image_modality)\b"
+        r"|\b(?:does not support|doesn't support|cannot accept|unsupported (?:content type|modality):?)\s+"
+        r"""['"]?(?:images?|image_url|input_image|vision|multimodal)\b"""
+        r"""|\b(?:images?|image_url|input_image|vision|multimodal)(?: inputs?| content| modality)?['"]?\s+"""
+        r"(?:is |are )?(?:not supported|unsupported|not allowed|only supported by certain models)\b"
+        r"|\b(?:only supports?|can only accept)\s+text(?:-only)?\s+inputs?\b",
+        diagnostic[:65_536], re.IGNORECASE,
+    ):
+        raise UnsupportedImageInput("当前模型不支持图片输入。") from None
 
 
 class TaskCancellation:
@@ -264,15 +291,16 @@ def backend_summary(config: Config) -> dict:
     }
 
 
-def _json_object(value: str | bytes) -> dict:
+def _json_object(value: str | bytes, *, model_output=False) -> dict:
+    failure = InvalidModelOutput if model_output else BackendError
     try:
         def reject_constant(_value):
             raise ValueError("Non-finite JSON number")
         result = json.loads(value, parse_constant=reject_constant)
     except (ValueError, TypeError, UnicodeError, RecursionError):
-        raise BackendError("模型返回的 JSON 格式不正确，请重试或更换模型。") from None
+        raise failure("模型返回的 JSON 格式不正确，请重试或更换模型。") from None
     if not isinstance(result, dict):
-        raise BackendError("模型返回的内容不是 JSON 对象，请重试或更换模型。")
+        raise failure("模型返回的内容不是 JSON 对象，请重试或更换模型。")
     return result
 
 
@@ -286,6 +314,37 @@ def _check_input(prompt: str, schema: dict) -> None:
         raise BackendError("模型请求格式不正确，请重新打开论文后重试。") from None
     if too_large:
         raise BackendError("发给模型的内容过长，请缩小本轮讲解范围后重试。")
+
+
+def _page_images(images, *, encode, cancellation):
+    """Return private PNG paths for Codex, or bounded base64 strings for wire transports."""
+    if not isinstance(images, (list, tuple)) or not 1 <= len(images) <= MAX_IMAGE_COUNT:
+        raise BackendError("公式转写的页面图片数量超出范围。")
+    result = []
+    total = 0
+    try:
+        for path in images:
+            cancellation.check()
+            if not isinstance(path, Path) or not path.is_absolute() or not path.is_file() or path.is_symlink():
+                raise BackendError("无法读取公式转写的页面图片。")
+            with path.open("rb") as fp:
+                size = os.fstat(fp.fileno()).st_size
+                total += size
+                if size > MAX_IMAGE_BYTES or total > MAX_IMAGE_BATCH_BYTES:
+                    raise BackendError("公式转写的页面图片过大。")
+                if fp.read(8) != b"\x89PNG\r\n\x1a\n":
+                    raise BackendError("公式转写的页面图片不是有效的 PNG。")
+                if encode:
+                    fp.seek(0)
+                    data = fp.read(size + 1)
+                    if len(data) != size:
+                        raise BackendError("公式转写的页面图片发生变化。")
+                    result.append(base64.b64encode(data).decode("ascii"))
+                else:
+                    result.append(str(path))
+    except OSError:
+        raise BackendError("无法读取公式转写的页面图片。") from None
+    return result
 
 
 def _stop_process_group(process: subprocess.Popen) -> None:
@@ -422,10 +481,11 @@ def _run_cli(command: list[str], prompt: str, cwd: Path, timeout: float) -> byte
                 env={key: value for key, value in os.environ.items() if key in env_keys},
             )
             is_request = "--json-schema" in command or "--output-schema" in command
+            image_input = "--input-format" in command or "--image" in command
             if is_request:
                 report_progress("waiting")
             streaming = is_request and ("stream-json" in command or "--json" in command)
-            observer = provider if streaming and getattr(_TASK_CONTEXT, "progress", None) else None
+            observer = provider if streaming and (image_input or getattr(_TASK_CONTEXT, "progress", None)) else None
             output = _read_cli_output(process, stderr, timeout, cancellation, observer)
             if process.returncode != 0:
                 stderr.seek(0)
@@ -446,6 +506,8 @@ def _run_cli(command: list[str], prompt: str, cwd: Path, timeout: float) -> byte
                             break
                 else:
                     diagnostic += b"\n" + output[-48_000:]
+                if image_input:
+                    _check_image_error(diagnostic)
                 raise BackendError(_cli_failure(diagnostic))
             return output
     except (OSError, ValueError, UnicodeError):
@@ -484,7 +546,12 @@ class CLIBackend:
         with _backend_scope(self):
             return self._generate(prompt, schema)
 
-    def _generate(self, prompt: str, schema: dict) -> dict:
+    def generate_images(self, prompt: str, schema: dict, images: list[Path]) -> dict:
+        with _backend_scope(self) as cancellation:
+            attachments = _page_images(images, encode=self.name == "claude", cancellation=cancellation)
+            return self._generate(prompt, schema, attachments)
+
+    def _generate(self, prompt: str, schema: dict, attachments=None) -> dict:
         report_progress("starting")
         _check_input(prompt, schema)
         executable = shutil.which(self.settings.executable)
@@ -505,21 +572,46 @@ class CLIBackend:
                 claude_stream = False
                 if self.name == "claude":
                     help_text = probe(["--help"])
+                    if attachments and not all(flag in help_text for flag in
+                                               (b"--input-format", b"--output-format", b"stream-json", b"--verbose")):
+                        raise UnsupportedImageInput("当前 Claude Code 版本不支持所需的图片输入格式。")
                     required = (b"--tools", b"--safe-mode", b"--strict-mcp-config", b"--json-schema",
                                 b"--disable-slash-commands", b"--no-session-persistence", b"--effort")
                     if not all(flag in help_text for flag in required):
                         raise BackendError("Claude Code 版本太旧，缺少所需的隔离或推理强度参数；请更新后重试。")
-                    claude_stream = bool(getattr(_TASK_CONTEXT, "progress", None)) and all(
+                    partial = bool(getattr(_TASK_CONTEXT, "progress", None)) and all(
                         flag in help_text for flag in (b"stream-json", b"--verbose", b"--include-partial-messages"))
-                    command = self._claude_command(executable, schema, streaming=claude_stream)
+                    claude_stream = partial or bool(attachments)
+                    command = self._claude_command(executable, schema, streaming=claude_stream, partial=partial)
+                    if attachments:
+                        command.extend(["--input-format", "stream-json"])
+                        content = [{"type": "text", "text": prompt}]
+                        content.extend({"type": "image", "source": {
+                            "type": "base64", "media_type": "image/png", "data": image,
+                        }} for image in attachments)
+                        prompt = json.dumps({"type": "user", "message": {"role": "user", "content": content},
+                                             "parent_tool_use_id": None}, ensure_ascii=False) + "\n"
                 else:
                     help_text = probe(["exec", "--help"])
+                    if attachments and b"--image" not in help_text:
+                        raise UnsupportedImageInput("当前 Codex 版本缺少传入页面图片的参数。")
                     required = (b"--ignore-user-config", b"--ignore-rules", b"--ephemeral", b"--output-schema")
                     if not all(flag in help_text for flag in required):
                         raise BackendError("Codex 版本太旧，缺少所需的隔离参数；请更新后重试。")
                     schema_path = root / "schema.json"
                     schema_path.write_text(json.dumps(schema), encoding="utf-8")
                     command = self._codex_command(executable, schema_path)
+                    if attachments:
+                        # A following option terminates clap's variadic --image before the stdin '-'.
+                        image_args = []
+                        for index, path in enumerate(attachments):
+                            if "," in path:
+                                # Codex splits commas, even inside a single argv value.
+                                alias = root / f"page-{index + 1}.png"
+                                alias.symlink_to(path)
+                                path = os.path.relpath(alias, cwd)
+                            image_args.extend(["--image", path])
+                        command[2:2] = image_args
                     overrides = [part for index, argument in enumerate(command) if argument == "-c"
                                  for part in command[index:index + 2]]
                     feature_output = probe([*overrides, "features", "list"])
@@ -537,18 +629,19 @@ class CLIBackend:
                     raise BackendError(TIMEOUT_MESSAGE)
                 output = self._run_cli(command, prompt, cwd, remaining)
                 report_progress("validating")
-                return self._parse_output(output, claude_stream=claude_stream)
+                return self._parse_output(output, claude_stream=claude_stream, image_input=bool(attachments))
         except OSError:
             raise BackendError("无法创建模型的临时工作目录，请检查本机磁盘空间和临时目录权限。") from None
 
     @staticmethod
-    def _claude_command(executable: str, schema: dict, streaming=False) -> list[str]:
+    def _claude_command(executable: str, schema: dict, streaming=False, partial=False) -> list[str]:
         # Safe mode disables executable customizations while preserving Claude's
         # existing authentication/model setup. An empty --setting-sources also
         # removes apiKeyHelper and incorrectly makes an authenticated CLI fail.
         return [
             executable, "--print", "--output-format", "stream-json" if streaming else "json",
-            *(["--verbose", "--include-partial-messages"] if streaming else []),
+            *(["--verbose"] if streaming else []),
+            *(["--include-partial-messages"] if partial else []),
             "--json-schema", json.dumps(schema),
             "--tools", "", "--safe-mode", "--disable-slash-commands", "--no-session-persistence",
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
@@ -586,7 +679,7 @@ class CLIBackend:
             command.extend(["-c", f"{key}={value}"])
         return command
 
-    def _parse_output(self, output: bytes, claude_stream=False) -> dict:
+    def _parse_output(self, output: bytes, claude_stream=False, image_input=False) -> dict:
         if self.name == "claude":
             if claude_stream:
                 response = None
@@ -602,12 +695,17 @@ class CLIBackend:
             else:
                 response = _json_object(output)
             if response.get("is_error") or response.get("subtype", "success") != "success":
-                raise BackendError(_cli_failure(_cli_error_diagnostic(response), "Claude Code"))
+                diagnostic = _cli_error_diagnostic(response)
+                if image_input:
+                    _check_image_error(diagnostic)
+                raise BackendError(_cli_failure(diagnostic, "Claude Code"))
             result = response.get("structured_output")
             if isinstance(result, dict):
                 return result
             if isinstance(response.get("result"), str):
-                return _json_object(response["result"])
+                return _json_object(response["result"], model_output=True)
+            if result is not None:
+                raise InvalidModelOutput("模型返回的内容不是 JSON 对象，请重试或更换模型。")
             raise BackendError("Claude Code 未返回完整的结构化讲解，请重试或更换模型。")
         result = None
         completed = False
@@ -617,7 +715,10 @@ class CLIBackend:
                     continue
                 event = _json_object(line)
                 if event.get("type") in ("error", "turn.failed"):
-                    raise BackendError(_cli_failure(_cli_error_diagnostic(event), "Codex"))
+                    diagnostic = _cli_error_diagnostic(event)
+                    if image_input:
+                        _check_image_error(diagnostic)
+                    raise BackendError(_cli_failure(diagnostic, "Codex"))
                 if event.get("type") == "turn.completed":
                     completed = True
                 item = event.get("item", {})
@@ -630,7 +731,7 @@ class CLIBackend:
             raise BackendError("Codex 未返回完整的结构化讲解，请重试或更换模型。")
         if len(result.encode("utf-8", errors="surrogatepass")) > MAX_OUTPUT_BYTES:
             raise BackendError("Codex 返回的结构化结果过长，请缩小讲解范围后重试。")
-        return _json_object(result)
+        return _json_object(result, model_output=True)
 
 
 class _NoRedirect(request.HTTPRedirectHandler):
@@ -791,7 +892,12 @@ class APIBackend:
         with _backend_scope(self) as cancellation:
             return self._generate(prompt, schema, cancellation)
 
-    def _generate(self, prompt: str, schema: dict, cancellation: TaskCancellation) -> dict:
+    def generate_images(self, prompt: str, schema: dict, images: list[Path]) -> dict:
+        with _backend_scope(self) as cancellation:
+            attachments = _page_images(images, encode=True, cancellation=cancellation)
+            return self._generate(prompt, schema, cancellation, attachments)
+
+    def _generate(self, prompt: str, schema: dict, cancellation: TaskCancellation, attachments=None) -> dict:
         report_progress("starting")
         _check_input(prompt, schema)
         settings = self.settings
@@ -800,11 +906,17 @@ class APIBackend:
         response_format = {"type": settings.response_format}
         if settings.response_format == "json_schema":
             response_format["json_schema"] = {"name": "paperread_response", "strict": True, "schema": schema}
+        content = prompt
+        image_input = bool(attachments)
+        if image_input:
+            content = [{"type": "text", "text": prompt}]
+            for image in attachments:
+                content.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + image}})
         payload = {
             "model": settings.model,
             "messages": [
                 {"role": "system", "content": "Return only a JSON object matching this JSON Schema: " + json.dumps(schema)},
-                {"role": "user", "content": prompt},
+                {"role": "user", "content": content},
             ],
             "response_format": response_format,
             "reasoning_effort": FIXED_REASONING_EFFORT,
@@ -833,14 +945,15 @@ class APIBackend:
                         response_type = getattr(response, "headers", {}).get("Content-Type", "").split(";")[0].strip().lower()
                         if response_type == "text/event-stream":
                             try:
-                                content = self._stream_content(self._response_chunks(response, deadline, MAX_STREAM_BYTES))
+                                chunks = self._response_chunks(response, deadline, MAX_STREAM_BYTES)
+                                content = self._stream_content(chunks, image_input=image_input)
                             except (OSError, http.client.HTTPException) as exc:
                                 cancellation.check()
                                 message = TIMEOUT_MESSAGE if isinstance(exc, TimeoutError) else "模型 API 的响应流已中断，请重试。"
                                 raise BackendError(message) from None
                             cancellation.check()
                             report_progress("validating")
-                            return _json_object(content)
+                            return _json_object(content, model_output=True)
                         output = self._read_response(response, deadline)
                     finally:
                         cancellation.discard(response)
@@ -848,16 +961,18 @@ class APIBackend:
                             self._responses.discard(response)
                 cancellation.check()
                 report_progress("validating")
-                return self._parse_response(_json_object(output))
+                return self._parse_response(_json_object(output), image_input=image_input)
             except error.HTTPError as exc:
                 code = exc.code
                 try:
-                    unsupported = payload["stream"] and code in (400, 422) and self._stream_unsupported(exc, deadline)
+                    unsupported_stream = False
+                    if code in (400, 422) and (image_input or payload["stream"]):
+                        unsupported_stream = self._stream_unsupported(exc, deadline, image_input=image_input)
                 finally:
                     cancellation.discard(exc.fp)
                     exc.close()
                     cancellation.check()
-                if unsupported:
+                if payload["stream"] and unsupported_stream:
                     payload["stream"] = False
                     continue
                 retryable = code in (408, 429) or 500 <= code <= 599
@@ -878,7 +993,7 @@ class APIBackend:
             cancellation.event.wait(delay)
 
     @classmethod
-    def _stream_unsupported(cls, response, deadline):
+    def _stream_unsupported(cls, response, deadline, image_input=False):
         # Compatibility fallback only on an explicit refusal of the stream
         # option. Never repeat a generation that started delivering events.
         try:
@@ -891,6 +1006,8 @@ class APIBackend:
             return False
         if not isinstance(details, dict):
             return False
+        if image_input:
+            _check_image_error(_cli_error_diagnostic(details))
         message = details.get("message")
         if details.get("param") == "stream":
             return True
@@ -947,7 +1064,7 @@ class APIBackend:
                     fields.append(line[5:].removeprefix(b" "))
 
     @classmethod
-    def _stream_content(cls, chunks):
+    def _stream_content(cls, chunks, image_input=False):
         parts = []
         output_size = 0
         finished = False
@@ -955,6 +1072,8 @@ class APIBackend:
             if data.strip() == b"[DONE]":
                 break
             event = _json_object(data)
+            if image_input and "error" in event:
+                _check_image_error(_cli_error_diagnostic(event))
             choices = event.get("choices")
             if "error" in event or not isinstance(choices, list):
                 raise BackendError("模型 API 返回的响应流不完整，请重试或检查 API 兼容性。")
@@ -1005,13 +1124,15 @@ class APIBackend:
         raise BackendError("模型 API 未返回 JSON 文本，请检查响应格式配置或更换模型。")
 
     @staticmethod
-    def _parse_response(response: dict) -> dict:
+    def _parse_response(response: dict, image_input=False) -> dict:
+        if image_input and "error" in response:
+            _check_image_error(_cli_error_diagnostic(response))
         try:
             choice = response["choices"][0]
             message = choice["message"]
             if message.get("refusal") or choice.get("finish_reason") not in (None, "stop"):
                 raise BackendError("模型 API 未完成可用的讲解，请重试或更换模型。")
-            return _json_object(APIBackend._answer_text(message["content"]))
+            return _json_object(APIBackend._answer_text(message["content"]), model_output=True)
         except (KeyError, IndexError, TypeError, AttributeError):
             raise BackendError("模型 API 返回的响应结构不正确，请检查 API 是否兼容或更换后端。") from None
 

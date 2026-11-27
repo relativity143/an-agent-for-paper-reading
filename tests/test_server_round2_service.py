@@ -317,6 +317,26 @@ class RoundTwoHTTPTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body)["timeout_seconds"], 600)
 
+    def test_pdf_equations_http_toggle_preserves_injected_backend_without_model_cli(self):
+        self.start_http()
+        status, body = self.request("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertIn("pdf_equations", json.loads(body)["features"])
+        with patch("server.backends.shutil.which", return_value=None), patch(
+                "server.service.create_backend", side_effect=AssertionError("unexpected backend construction")):
+            status, body = self.request("GET", "/api/settings")
+            self.assertEqual(status, 200)
+            self.assertIs(json.loads(body)["pdf_equations"], True)
+            self.assertEqual(self.request("PUT", "/api/settings", {"pdf_equations": "false"})[0], 400)
+            for enabled in (False, True):
+                status, body = self.request("PUT", "/api/settings", {"pdf_equations": enabled})
+                self.assertEqual(status, 200, body)
+                result = json.loads(body)
+                self.assertIs(result["pdf_equations"], enabled)
+                self.assertEqual(result["backend"], "test")
+                self.assertIs(self.app.backend, self.backend)
+                self.assertEqual(core.read_json(self.home / "config.json"), {"pdf_equations": enabled})
+                self.assertEqual(json.loads(self.request("GET", "/api/settings")[1]), result)
     def test_header_and_parser_errors_are_chinese(self):
         self.start_http()
         for method, route, body, headers, expected in (

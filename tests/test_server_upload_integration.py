@@ -130,7 +130,7 @@ class UploadIntegrationTests(unittest.TestCase):
         cached = self.store.papers / paper
         self.assertEqual(metadata["title"], "synthetic-paper")
         self.assertEqual(self.json_request("GET", resource), metadata)
-        self.assertEqual(self.json_request("GET", resource + "/content"), {"pdf": resource + "/pdf"})
+        self.assertEqual(self.json_request("GET", resource + "/content"), {"pdf": resource + "/pdf", "equations": []})
         listing = self.json_request("GET", "/api/papers")["papers"]
         self.assertEqual([item["paper"] for item in listing], [paper])
         self.assertEqual(listing[0]["explanations"], 0)
@@ -144,7 +144,7 @@ class UploadIntegrationTests(unittest.TestCase):
         self.assertIsNone(saved_metadata["source_url"])
         self.assertEqual(saved_metadata["source_sha256"], hashlib.sha256(self.pdf).hexdigest())
 
-        with patch("server.service.extract_pdf", return_value=("[PDF 第 1 页]\nSynthetic upload fixture.", 1)) as extract:
+        with patch("server.service._extract_pdf_pages", return_value=["Synthetic upload fixture."]) as extract:
             request = {"mode": "continue", "reading_context": "从基础讲起。",
                        "record_version": self.json_request("GET", resource + "/record")["version"]}
             task = self.json_request("POST", resource + "/explain", request, expected=202)["task"]

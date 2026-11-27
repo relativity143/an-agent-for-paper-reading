@@ -278,7 +278,7 @@ class StageServiceTests(unittest.TestCase):
         data.update(source="pdf_only", sections=[], paragraphs=[], figures=[], equations=[])
         core.write_json(self.path / "paper.json", data)
         (self.path / "paper.pdf").write_bytes(b"%PDF-synthetic-only")
-        with patch("server.service.extract_pdf", return_value=("[PDF 第 1 页]\nSynthetic model source text.", 1)):
+        with patch("server.service._extract_pdf_pages", return_value=["Synthetic model source text."]):
             self.shown(pdf_response(fixtures.overview()))
             self.shown(pdf_response(recap()), "recap")
             self.shown(pdf_response(deep_outline()), "deep")
