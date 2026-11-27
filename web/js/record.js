@@ -6,6 +6,10 @@
 import { renderInline, typeset } from './rich.js';
 
 export const STATUS_LABEL = { explained: '讲过', unsure: '还不懂', known: '已经会' };
+export const PREREQUISITE_LABELS = { known: '已经会', basics: '需要补', unsure: '不确定' };
+const assessmentMarkers = new Map(Object.entries(PREREQUISITE_LABELS)
+  .map(([choice, label]) => [`本次基础自评：${label}`, choice]));
+const assessmentStatus = (choice) => choice === 'known' ? 'known' : 'unsure';
 const STATUS_ORDER = ['unsure', 'explained', 'known'];
 const MAX_NAME = 80;
 const MAX_NOTE = 200;
@@ -144,9 +148,13 @@ export function createRecord({ api, paper, busy, onChange, jump }) {
   }
 
   function changed(rows) {
-    const before = record.concepts.map((c) => [c.name, c.status, c.note || null]);
-    const after = rows.map((r) => [r.name, r.status, r.note]);
-    return JSON.stringify(before) !== JSON.stringify(after);
+    if (rows.length !== record.concepts.length) return true;
+    // 恢复的基础和其余记录分开显示，合并时顺序变化无需写回。
+    const before = new Map(record.concepts.map((c) => [c.name, c]));
+    return rows.some(({ name, status, note }) => {
+      const previous = before.get(name);
+      return !previous || previous.status !== status || (previous.note || null) !== note;
+    });
   }
 
   // 保存整份记录。别处改过（409）时重新读取，让读者在新的内容上再改。
@@ -216,7 +224,7 @@ export function createRecord({ api, paper, busy, onChange, jump }) {
     actions.append(keep, clear);
     confirmBox.replaceChildren(
       el('h2', '', '上次读这篇时的记录'),
-      el('p', 'hint', chosenNames.size ? '这些是本次基础清单以外的旧记录，请另行核对后确认。刚才选过的基础会保留。' : '讲解会按这份记录来讲。先看一遍：已经会了的改成“已经会”，其实没懂的改成“还不懂”，不想要的删掉。确认之后才会使用。'),
+      el('p', 'hint', chosenNames.size ? '请核对基础清单以外的旧记录。你在这篇论文中确认过的基础选择会保留。' : '讲解会按这份记录来讲。先看一遍：已经会了的改成“已经会”，其实没懂的改成“还不懂”，不想要的删掉。确认之后才会使用。'),
       view.root, actions, status,
     );
   }
@@ -242,6 +250,29 @@ export function createRecord({ api, paper, busy, onChange, jump }) {
     onChange();
   }
 
+  function includePrerequisites(items) {
+    chosenNames = new Set(items.map((item) => item.name.toLowerCase()));
+    if (record.concepts.every((c) => chosenNames.has(c.name.toLowerCase()))) confirmed = true;
+    conflict = false;
+    showConfirm();
+    onChange();
+  }
+
+  function restorePrerequisites(items) {
+    const records = new Map((record?.concepts || []).map((c) => [c.name.toLowerCase(), c]));
+    const choices = items.map(({ name }) => {
+      const row = records.get(name.toLowerCase());
+      if (!row?.note) return null;
+      // 旧记录把“需要补”和“不确定”都存为 unsure。只有自评行和当前状态一致才能恢复。
+      const markers = row.note.split(/\r?\n/).filter((line) => assessmentMarkers.has(line));
+      if (markers.length !== 1) return null;
+      const choice = assessmentMarkers.get(markers[0]);
+      return row.status === assessmentStatus(choice) ? choice : null;
+    });
+    if (choices.every(Boolean)) includePrerequisites(items);
+    return choices;
+  }
+
   // 只改变明确选择过的本文基础；其他条目与原来源由完整列表及后端共同保留。
   async function applyPrerequisites(choices) {
     if (!supported()) throw new Error('概念记录暂时无法读取，请重新打开论文后再确认。');
@@ -249,19 +280,14 @@ export function createRecord({ api, paper, busy, onChange, jump }) {
     for (const { name, choice } of choices) {
       let row = rows.find((c) => c.name.toLowerCase() === name.toLowerCase());
       if (!row) { row = { name, status: 'unsure', note: null }; rows.push(row); }
-      row.status = choice === 'known' ? 'known' : 'unsure';
-      const label = { known: '已经会', basics: '需要补', unsure: '不确定' }[choice];
-      const marker = `本次基础自评：${label}`;
-      const previous = (row.note || '').replace(/(?:\n|^)本次基础自评：(?:已经会|需要补|不确定)/g, '').trim();
+      row.status = assessmentStatus(choice);
+      const marker = `本次基础自评：${PREREQUISITE_LABELS[choice]}`;
+      const previous = (row.note || '').split(/\r?\n/).filter((line) => !assessmentMarkers.has(line)).join('\n').trim();
       row.note = previous ? `${Array.from(previous).slice(0, MAX_NOTE - marker.length - 1).join('')}\n${marker}` : marker;
     }
     try {
       adopt(await api().saveRecord(paper(), record.version, rows));
-      chosenNames = new Set(choices.map((c) => c.name.toLowerCase()));
-      if (!record.concepts.some((c) => !chosenNames.has(c.name.toLowerCase()))) confirmed = true;
-      conflict = false;
-      showConfirm();
-      onChange();
+      includePrerequisites(choices);
     } catch (error) {
       if (error.status === 409) {
         await load();
@@ -367,6 +393,7 @@ export function createRecord({ api, paper, busy, onChange, jump }) {
     reconfirm: load,
     refresh,
     supported,
+    restorePrerequisites,
     applyPrerequisites,
     setGateVisible(value) {
       gateVisible = value;

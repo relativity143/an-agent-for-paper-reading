@@ -10,6 +10,7 @@ import { createReadingContext } from './reading-context.js';
 import { createRecord } from './record.js';
 import { createLayout } from './layout.js';
 import { createMap } from './map.js';
+import { createEquations } from './equations.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -38,6 +39,12 @@ const state = {
 };
 
 const paperView = createPaperView(els.paper, els.paperPane);
+// PDF 公式转写的状态和列表（4.11 节）。转写在任务里顺带做，所以每轮任务结束后重新读一次。
+const equations = createEquations({
+  api: { getPaper: (p) => state.api.getPaper(p), getContent: (p) => state.api.getContent(p) },
+  paper: () => (paperView.isPdf() ? state.paper : null),
+  gotoPage(page) { layoutView.showPaper(); paperView.gotoPage(page); },
+});
 // 只看原文、并排、只看讲解；并排时可以拖中缝。
 const layoutView = createLayout({ layout: $('layout'), divider: $('divider'), switcher: $('view-switch') });
 let pdfFieldsOpen = false; // PDF 论文：读者点开了“引用原文”那两栏
@@ -61,6 +68,7 @@ function fitQuestion() {
 }
 const readingContext = createReadingContext($('reading-context'), {
   api: () => state.api, paper: () => state.paper, setBusy,
+  restoreChoices: (items) => record.restorePrerequisites(items),
   saveChoices: (choices) => record.applyPrerequisites(choices), onChange: refreshButtons,
   jump(where) {
     layoutView.showPaper();
@@ -220,7 +228,9 @@ function refreshButtons() {
 }
 
 function setBusy(busy) {
+  const finished = state.busy && !busy;
   state.busy = busy;
+  if (finished) equations.refresh();
   readingContext.setBusy(busy);
   refreshButtons();
   // 设置面板开着时，让它跟着变：生成中不能切换后端，生成完放开。
@@ -705,17 +715,22 @@ function bindEvents() {
     }, 0);
   });
   els.paperPane.addEventListener('scroll', hideAsk, { passive: true });
-  // 从浏览器的前进/后退缓存返回也算重新打开，不能复用上次确认。
-  window.addEventListener('pageshow', (event) => {
-    if (event.persisted && state.api?.mode === 'live' && state.paper) {
-      readingContext.reset(true);
-      readingContext.load();
-      record.load();
+  // 在途任务沿用原页面。空闲时返回则从磁盘恢复本篇选择，开始新的阅读会话。
+  window.addEventListener('pageshow', async (event) => {
+    if (event.persisted && state.api?.mode === 'live' && state.paper && !state.busy) {
+      setBusy(true);
+      try { await loadReadingState(true); } finally { setBusy(false); }
     }
   });
   document.addEventListener('mousedown', (event) => {
     if (event.target !== els.askSelection && !els.paper.contains(event.target)) hideAsk();
   });
+}
+
+async function loadReadingState(live) {
+  readingContext.reset(live);
+  await record.load();
+  await readingContext.load();
 }
 
 // 还没指定论文时：直接把打开论文的入口放在页面上。
@@ -749,7 +764,7 @@ async function start() {
   setBusy(true);
   try {
     state.api = await createApi();
-    const manager = createManager({ api: state.api, current: () => state.paper, onBackend: showBackend, busy: () => state.busy });
+    const manager = createManager({ api: state.api, current: () => state.paper, onBackend: (name, model) => { showBackend(name, model); equations.refresh(); }, busy: () => state.busy });
     state.manager = manager;
     if (manager.live) {
       showBackend(state.api.backend);
@@ -775,11 +790,7 @@ async function start() {
     setStatus('正在打开论文…');
     const meta = await openPaper(input);
     state.paper = meta.paper;
-    // 每次打开都重新问；历史仅用于回看，不作为这一次的基础。
-    readingContext.reset(manager.live);
-    // 上次的概念记录：不是空的就先摆出来，确认之后才能继续。
-    await record.load();
-    await readingContext.load();
+    await loadReadingState(manager.live);
     mapView.sync();
     const content = await state.api.getContent(state.paper);
     // PDF 的正文接口只给出文件地址，标题和作者取自论文信息。
@@ -792,6 +803,7 @@ async function start() {
     renderSteps(null);
     paperView.render(state.content);
     if (paperView.isPdf()) {
+      equations.update(meta, content);
       syncPdfFields();
       els.question.placeholder = '直接写问题，或先在左边选中一句原文（选不了就点“引用原文”）';
     }
@@ -806,7 +818,7 @@ async function start() {
     if (!history.length) {
       if (manager.live) {
         // 不自动开始：生成导读要调用模型，要等一两分钟，期间也换不了后端。让读者自己点。
-        const start = noteCard('先查看本文需要哪些基础，再选择已经会的和需要补的。确认后点“继续”生成全文导读；模型可在右上角选择。');
+        const start = noteCard('基础选择就绪后，点“继续”生成全文导读。可在右上角选择模型。');
         start.classList.add('card-start');
         els.cards.append(start);
       } else {

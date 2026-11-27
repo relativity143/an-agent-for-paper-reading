@@ -245,10 +245,22 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
       el('span', 'hint', `${MIN_TIMEOUT} 到 ${MAX_TIMEOUT} 之间的整数。模型的回答不合格时会自动重来一次，所以一轮最长可能等到这个数的两倍。`));
     timeRow.hidden = !hasTimeout;
 
+    // PDF 公式识别（4.11 节）：旧版服务不返回这一项，那时不显示。
+    const hasEquations = typeof settings.pdf_equations === 'boolean';
+    const equationRow = el('label', 'settings-check');
+    const equationBox = el('input');
+    equationBox.type = 'checkbox';
+    equationBox.checked = settings.pdf_equations === true;
+    const equationText = el('span', 'settings-check-text');
+    equationText.append(el('span', 'settings-label', '识别 PDF 里的公式'),
+      el('span', 'hint', 'PDF 抽出的文字会把公式拆散。开着时，每篇 PDF 第一次讲解前，把各页的图片交给模型，把行间公式抄成 LaTeX 存下来，以后每轮都用。每篇只做一次，按页数大约要调用模型几次到十几次，用的是当前后端的额度。HTML 论文不受影响。'));
+    equationRow.append(equationBox, equationText);
+    equationRow.hidden = !hasEquations;
+
     const save = el('button', 'btn btn-primary', '保存');
     save.type = 'submit';
     const fields = el('fieldset', 'settings-fields');
-    fields.append(group, modelRow, timeRow, save);
+    fields.append(group, modelRow, timeRow, equationRow, save);
     fields.disabled = generating;
 
     root.addEventListener('submit', async (event) => {
@@ -272,12 +284,20 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
         }
         changes.timeout_seconds = seconds;
       }
+      // 只改了公式开关时单独保存它：后端允许只带这一项，这样当前后端不可用时也能改。
+      const sameModel = !('model' in changes) || changes.model === (chosenModel(settings) || null);
+      const onlyEquations = hasEquations && equationBox.checked !== settings.pdf_equations
+        && chosen === settings.backend && sameModel
+        && (!hasTimeout || changes.timeout_seconds === settings.timeout_seconds);
+      if (hasEquations) changes.pdf_equations = equationBox.checked;
       fields.disabled = true;
       status.textContent = '正在保存…';
       try {
-        const updated = await api.saveSettings(changes);
+        const updated = await api.saveSettings(onlyEquations ? { pdf_equations: equationBox.checked } : changes);
         onBackend(updated.backend, chosenModel(updated));
-        const what = [backendLabel(updated.backend), chosenModel(updated) || '默认模型'].join(' · ');
+        const what = onlyEquations
+          ? (updated.pdf_equations ? '识别 PDF 公式已打开' : '识别 PDF 公式已关闭')
+          : [backendLabel(updated.backend), chosenModel(updated) || '默认模型'].join(' · ');
         settingsBody.replaceChildren(renderSettings(updated, `已保存：${what}。下一轮讲解生效。`));
       } catch (error) {
         // 没保存成：留着读者填的内容，只放开表单、写明原因。

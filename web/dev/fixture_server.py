@@ -279,6 +279,22 @@ class ScriptedBackend:
             assume["explained_at"] = entry["where"] if entry else None
         return output
 
+    def generate_images(self, prompt, schema, images):
+        """PDF 公式转写（约定 4.11 节）：样例 PDF 的第 2 页给一条带编号的公式，第 3 页给一条没编号的。
+        别的页没有公式。不看图片，只按提示里列的页码回答。"""
+        time.sleep(min(self.delay, 1.0))
+        listed = re.search(r"图片依次为文件第 ([\d, ]+) 页", prompt)
+        numbers = [int(n) for n in listed.group(1).split(",")] if listed else []
+        rows = []
+        if 2 in numbers:
+            rows.append({"page": 2, "label": "1",
+                         "latex": r"W=\frac{1}{2\pi i}\oint_{\mathrm{BZ}} \mathrm{d}k\,\partial_k \ln \det h(k)",
+                         "before": PDF_PAGES[1][:30]})
+        if 3 in numbers:
+            rows.append({"page": 3, "label": None, "latex": r"E_\pm(k)=\pm\lvert v+w e^{ik}\rvert",
+                         "before": PDF_PAGES[2][:30]})
+        return {"equations": rows}
+
     def generate(self, prompt, schema):
         # 真实模型一轮要一两分钟。加上等待，才能看到“生成中”时页面的样子。
         # 等的时候留意“停止”：被停止的这一轮不取固定输出，和真实后端一样马上结束。

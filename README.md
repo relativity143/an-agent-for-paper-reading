@@ -4,7 +4,7 @@
 
 A physics-grounded agent that helps readers enter unfamiliar research fields by supplying the essential terminology and foundational knowledge needed to understand their papers.
 
-> **Status: local web agent and Skill available.** The web reader connects to model backends and supports source navigation, per-paper concept records, and saved map layouts. It first explains the paper's prerequisites and their purpose, then asks readers to choose “already know / need help / unsure” before starting the guided reading. See [local setup](server/README.md) and the [opening-flow notes](docs/prerequisites-first-delivery.md). Offline and browser regressions are available; human comprehension gains have not been evaluated. The sections below retain the broader design and future plans.
+> **Status: local web agent and Skill available.** The web reader connects to model backends and supports source navigation, per-paper concept records, and saved map layouts. It first explains the paper's prerequisites and their purpose, then asks readers to choose “already know / need help / unsure”. Reopening the same paper restores confirmed choices that still match. Readers can edit them or continue once every prerequisite has an answer and any other concept records have been reviewed. See [local setup](server/README.md) and the [opening-flow notes](docs/prerequisites-first-delivery.md). Offline and browser regressions are available; human comprehension gains have not been evaluated. The sections below retain the broader design and future plans.
 
 ## Why this project
 

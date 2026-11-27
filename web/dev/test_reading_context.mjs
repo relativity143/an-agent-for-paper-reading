@@ -15,6 +15,8 @@ const sourceId = content.blocks.find(b => /^S\d+\.p\d+$/.test(b.id)).id;
 const prerequisites = { paper, ready: true, items: names.map(name => ({ name, description: `${name}的简单解释`, why: `本文用${name}理解模型`, where: { ids: [`${sourceId}.s1`], page: null, quote: null } })) };
 const initial = { version: 3, concepts: [
   { name: names[0], status: 'known', note: '原来的备注', explained_in: 'old-explanation', where: 'S1.p1', updated: '2026-01-01' },
+  { name: names[1], status: 'explained', note: '上次模型讲过', explained_in: 'old-explanation' },
+  { name: names[2], status: 'known', note: '本次基础自评：已经会一些' },
   { name: '以前的其他概念', status: 'known', note: '需单独核对', explained_in: 'older', where: 'S1.p2', updated: '2026-01-01' },
 ] };
 let record = structuredClone(initial), cached = false, prereqMode = 'normal', explanationMode = 'normal';
@@ -53,6 +55,10 @@ try {
     if (pathname.endsWith('/explanations')) return json(history);
     if (pathname.endsWith('/map')) return json({ version: 0, nodes: [], notes: [] });
     if (pathname.endsWith('/record')) {
+      if (pathname.split('/')[3] !== paper) {
+        assert.equal(request.method(), 'GET', 'opening a different paper must not write a self-assessment');
+        return json({ version: 0, concepts: [] });
+      }
       if (request.method() === 'GET') return json(record);
       const body = request.postDataJSON(); saves.push(body);
       if (saveMode === 'fail') { saveMode = 'normal'; return json({ error: '记录保存暂时失败' }, 503); }
@@ -148,6 +154,9 @@ try {
   const input = page.locator('[data-context-input]'), next = page.locator('#continue-btn'), ask = page.locator('#ask-btn');
   const waitIdle = () => page.waitForFunction(() => !document.querySelector('[data-context-confirm]').disabled);
   const choose = async (index, value) => page.locator(`input[name="prerequisite-${index}"][value="${value}"]`).check();
+  const edit = page.locator('[data-context-edit]');
+  const selectedChoices = () => page.locator('.prerequisite-item').evaluateAll(items =>
+    items.map(item => item.querySelector('input:checked')?.value ?? null));
   const save = async () => { await confirm.click(); await waitIdle(); };
   const confirmOld = async () => { await page.getByRole('button', { name: '按这份记录继续', exact: true }).click(); await page.locator('#record-confirm').waitFor({ state: 'hidden' }); };
   const waitExplanation = async count => { await page.locator(`.card[data-id="explanation-${count}"]`).waitFor(); await waitIdle(); };
@@ -176,6 +185,7 @@ try {
   assert.deepEqual(record.concepts.filter(c => names.includes(c.name)).map(c => c.status), ['known', 'unsure', 'unsure']);
   assert.equal(record.concepts[0].explained_in, 'old-explanation'); assert.match(record.concepts[0].note, /原来的备注/);
   assert.match(record.concepts.find(c => c.name === names[1]).note, /需要补/); assert.match(record.concepts.find(c => c.name === names[2]).note, /不确定/);
+  assert.match(record.concepts.find(c => c.name === names[2]).note, /本次基础自评：已经会一些/, 'lookalike prose survives an explicit assessment');
   assert.equal(await next.isDisabled(), true, 'unlisted old records require explicit confirmation');
   assert.equal(await page.locator('#record-confirm .record-item').count(), 1, 'gate includes only unlisted old concepts');
   await page.locator('#record-confirm .record-item .record-status').selectOption('unsure'); await confirmOld();
@@ -203,24 +213,46 @@ try {
   assert.doesNotMatch(await page.locator('.card-stopped').textContent(), /最后模型状态/);
   assert.ok(await page.locator('[data-pending]').count() > 0);
 
-  await page.reload(); await waitIdle();
+  const savesBeforeReload = saves.length;
+  await page.reload(); await edit.waitFor(); await waitIdle();
   assert.equal(preparations.length, 1, 'cached list does not regenerate');
-  assert.equal(await page.locator('.prerequisite-item input:checked').count(), 0, 'reload forgets all choices despite saved records');
-  assert.equal(await input.inputValue(), ''); assert.equal(await next.isDisabled(), true);
+  assert.equal(saves.length, savesBeforeReload, 'restoring a complete assessment does not write a record');
+  assert.equal(await input.isVisible(), false);
+  assert.equal(await next.isDisabled(), true);
+  assert.deepEqual(await page.locator('#record-confirm .record-name').allTextContents(), ['以前的其他概念']);
+  await edit.click();
+  assert.deepEqual(await selectedChoices(), ['known', 'basics', 'unsure']);
+  assert.equal(await input.inputValue(), '');
+  await page.locator('[data-context-cancel]').click();
   await page.setViewportSize({ width: 390, height: 844 });
   const geometry = await page.evaluate(() => ({ cards: document.querySelector('#cards').clientHeight, bottom: document.querySelector('#composer').getBoundingClientRect().bottom, height: innerHeight, width: document.documentElement.scrollWidth }));
   assert.ok(geometry.cards > 40 && geometry.bottom <= geometry.height + 1 && geometry.width <= 390, JSON.stringify(geometry));
   await page.setViewportSize({ width: 1280, height: 900 });
-  await page.locator('[data-context-zero]').click(); assert.equal(await next.isDisabled(), true); await save();
   await page.getByRole('button', { name: '清空其余旧记录', exact: true }).click(); await page.waitForFunction(() => !document.querySelector('#continue-btn').disabled);
-  assert.deepEqual(record.concepts.map(c => c.name).sort(), [...names].sort(), 'clearing old records preserves freshly chosen prerequisites');
-  assert.ok(record.concepts.every(c => c.status === 'unsure' && /需要补/.test(c.note)));
-  explanationMode = 'ended'; await next.click(); await waitExplanation(5);
-  assert.equal(await next.isDisabled(), true); await page.locator('#question').fill('主线后继续问'); assert.equal(await ask.isEnabled(), true);
-  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))); await waitIdle();
-  assert.equal(await page.locator('.prerequisite-item input:checked').count(), 0); assert.equal(await ask.isDisabled(), true);
+  assert.deepEqual(record.concepts.map(c => c.name).sort(), [...names].sort(), 'clearing old records preserves restored prerequisites');
+  explanationMode = 'normal'; await page.locator('#question').fill('重开后继续问'); await ask.click(); await waitExplanation(5);
+  assert.notEqual(requests[4].reading_session, requests[3].reading_session, 'reload starts a fresh reading session');
+  assert.doesNotMatch(requests[4].reading_context, /理解主要结论|先理解必要推导/);
+  for (const text of ['线性代数：已经会', '量子态：需要补', '简并：不确定']) assert.ok(requests[4].reading_context.includes(text));
 
-  await page.locator('[data-context-zero]').click(); saveMode = 'fail'; await save();
+  await edit.click(); await page.locator('[data-context-zero]').click(); await input.fill('只用于这一轮的目标');
+  assert.equal(await next.isDisabled(), true); await save();
+  assert.ok(record.concepts.every(c => c.status === 'unsure' && /需要补/.test(c.note)));
+  explanationMode = 'ended'; await next.click(); await waitExplanation(6);
+  assert.match(requests[5].reading_context, /只用于这一轮的目标/);
+  assert.equal(await next.isDisabled(), true); await page.locator('#question').fill('主线后继续问'); assert.equal(await ask.isEnabled(), true);
+  const savesBeforeReturn = saves.length;
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+  await edit.waitFor(); await waitIdle();
+  assert.equal(await input.isVisible(), false);
+  assert.equal(await page.locator('#record-confirm').isVisible(), false);
+  await page.locator('#question').fill('从后退缓存返回'); await ask.click(); await waitExplanation(7);
+  assert.notEqual(requests[6].reading_session, requests[5].reading_session);
+  assert.doesNotMatch(requests[6].reading_context, /只用于这一轮的目标/);
+  assert.equal(saves.length, savesBeforeReturn, 'BFCache restore leaves the record untouched');
+  await edit.click(); assert.deepEqual(await selectedChoices(), ['basics', 'basics', 'basics']);
+  assert.equal(await input.inputValue(), '');
+  await choose(0, 'known'); saveMode = 'fail'; await save();
   assert.match(await page.locator('[data-context-error]').textContent(), /保存暂时失败/); assert.equal(await ask.isDisabled(), true);
   saveMode = 'conflict'; const beforeConflict = saves.length; await save();
   assert.equal(saves.length, beforeConflict + 1, '409 never silently retries or overwrites');
@@ -277,10 +309,45 @@ try {
   await page.locator('[data-context-stop]').click(); await page.waitForFunction(() => !document.querySelector('[data-context-prepare]').disabled);
   prereqMode = 'missing'; await page.reload(); await waitIdle(); assert.match(await page.locator('[data-context-error]').textContent(), /更新后端/);
   assert.equal(await input.isVisible(), false, 'old backend never falls back to blank self-report');
-  cached = true; prereqMode = 'normal'; await page.goto('https://reading.test/?paper=another-paper'); await waitIdle();
+  cached = true; prereqMode = 'normal';
+  history = [{ ...samples[0], id: 'history-overview' }]; pending = null;
+  // Records created before this change only carry the explicit assessment in the note.
+  record = { version: 17, concepts: [
+    { name: names[0], status: 'known', note: '原来的备注\n本次基础自评：已经会' },
+    { name: '清单外的旧记录', status: 'explained', note: '原来的位置在两项基础之间' },
+    { name: names[1], status: 'unsure', note: '本次基础自评：需要补' },
+    { name: names[2], status: 'unsure', note: '本次基础自评：不确定' },
+  ] };
+  const legacySaves = saves.length;
+  await page.reload(); await edit.waitFor(); await waitIdle();
+  assert.equal(await input.isVisible(), false); assert.equal(await next.isDisabled(), true);
+  assert.deepEqual(await page.locator('#record-confirm .record-name').allTextContents(), ['清单外的旧记录']);
+  await confirmOld();
+  assert.equal(saves.length, legacySaves, 'confirming unchanged interleaved records makes no write even when display order differs');
+  assert.equal(await next.isEnabled(), true);
+  await edit.click(); assert.deepEqual(await selectedChoices(), ['known', 'basics', 'unsure']);
+  await page.locator('[data-context-cancel]').click();
+  assert.equal(saves.length, legacySaves, 'legacy self-assessments restore without migration writes');
+
+  await page.locator('#record-btn').click();
+  const recordDialog = page.locator('#record-dialog');
+  await recordDialog.locator('.record-item', { hasText: names[0] }).locator('.record-status').selectOption('explained');
+  await recordDialog.getByRole('button', { name: '保存', exact: true }).click();
+  await recordDialog.waitFor({ state: 'hidden' });
+  const afterRecordEdit = saves.length;
+  await page.reload(); await input.waitFor(); await waitIdle();
+  assert.deepEqual(await selectedChoices(), [null, 'basics', 'unsure'], 'editing a record invalidates only its conflicting assessment');
+  assert.equal(await next.isDisabled(), true);
+  await save(); assert.equal(saves.length, afterRecordEdit);
+  await choose(0, 'unsure'); await save(); await edit.waitFor();
+  assert.equal(await next.isDisabled(), true); await confirmOld();
+  assert.equal(saves.length, afterRecordEdit + 1, 'only the new self-assessment writes to the record');
+  assert.equal(await next.isEnabled(), true);
+
+  await page.goto('https://reading.test/?paper=another-paper'); await input.waitFor(); await waitIdle();
   assert.equal(await page.locator('.prerequisite-item input:checked').count(), 0); assert.equal(await next.isDisabled(), true);
   await page.goto('https://reading.test/?mock=1'); await page.locator('.card[data-id]').waitFor();
   assert.equal(await page.locator('#reading-context').isVisible(), false);
   assert.deepEqual(browserErrors, []);
-  console.log('PASS: prerequisite-first/cache/blank choices, no implicit knowledge, preserved sources/unlisted records, old-record edit/clear, versioned save/409/failure, context/session/receipts/cancel, native SSE progress/reconnect, timeout detail, reopen/mobile/map/settings/library/static mock.');
+  console.log('PASS: prerequisite-first/cache, explicit and legacy assessment restore, partial assessment after a record edit, no implicit knowledge, preserved sources/unlisted records, old-record edit/clear, versioned save/409/failure, context/session/receipts/cancel, native SSE progress/reconnect, timeout detail, reopen/mobile/map/settings/library/static mock.');
 } finally { await browser.close(); console.log('本次临时测试浏览器已关闭。'); }

@@ -1,7 +1,7 @@
-// 本文清单不表示读者掌握；选择只在本页保留，确认后才写入概念记录。
+// 基础自评从本篇概念记录恢复，阅读目标和讲解会话只保留在当前页面。
 import { startTaskProgress } from './task-progress.js';
+import { PREREQUISITE_LABELS as LABELS } from './record.js';
 
-const LABELS = { known: '已经会', basics: '需要补', unsure: '不确定' };
 function node(tag, text, className) {
   const result = document.createElement(tag);
   if (text !== undefined) result.textContent = text;
@@ -9,7 +9,7 @@ function node(tag, text, className) {
   return result;
 }
 
-export function createReadingContext(root, { api, paper, setBusy, saveChoices, onChange, jump }) {
+export function createReadingContext(root, { api, paper, setBusy, restoreChoices, saveChoices, onChange, jump }) {
   const find = (name) => root.querySelector(`[data-context-${name}]`);
   const editor = find('editor'), choices = find('choices'), list = find('list');
   const input = find('input'), error = find('error'), progress = find('progress');
@@ -37,7 +37,7 @@ export function createReadingContext(root, { api, paper, setBusy, saveChoices, o
     input.disabled = busy;
     list.querySelectorAll('input').forEach((element) => { element.disabled = busy; });
     if (confirmed !== null) {
-      description.textContent = `本次基础已确认：${savedSelection.filter((s) => s === 'known').length} 项已经会，${savedSelection.filter((s) => s === 'basics').length} 项需要补，${savedSelection.filter((s) => s === 'unsure').length} 项不确定。`;
+      description.textContent = `本文已保存的基础选择：${savedSelection.filter((s) => s === 'known').length} 项已经会，${savedSelection.filter((s) => s === 'basics').length} 项需要补，${savedSelection.filter((s) => s === 'unsure').length} 项不确定。`;
       description.title = confirmed;
     }
   }
@@ -65,6 +65,19 @@ export function createReadingContext(root, { api, paper, setBusy, saveChoices, o
     render();
   }
 
+  function contextFor(goal) {
+    return ['读者对本文所需基础的逐项自评：', ...items.map((item, index) => `${item.name}：${LABELS[selected[index]]}。`),
+      '已经会的可直接使用；需要补的先讲必要基础；不确定的先做简短确认，不假定掌握。', ...(goal ? [`本次阅读目标：${goal}`] : [])].join('\n');
+  }
+
+  function useSelection(context, goal) {
+    confirmed = context;
+    session = crypto.randomUUID();
+    savedSelection = [...selected];
+    savedGoal = goal;
+    editing = false;
+  }
+
   function adopt(result) {
     if (!result || result.paper !== paper() || result.ready !== true || !Array.isArray(result.items)
       || result.items.length < 1 || result.items.length > 8
@@ -73,7 +86,8 @@ export function createReadingContext(root, { api, paper, setBusy, saveChoices, o
       throw new Error('本文基础清单不完整，暂时不能开始阅读。请重新分析。');
     }
     items = result.items;
-    selected = items.map(() => null);
+    selected = restoreChoices(items);
+    if (selected.every(Boolean)) useSelection(contextFor(''), '');
     drawList();
   }
   const failure = (reason) => reason.status === 404 ? '当前后端还不支持本文基础分析，请更新后端后重新打开。'
@@ -143,14 +157,13 @@ export function createReadingContext(root, { api, paper, setBusy, saveChoices, o
     }
     const goal = input.value.trim();
     const version = generation;
-    const context = ['本文所需基础由读者本次逐项确认：', ...items.map((item, index) => `${item.name}：${LABELS[selected[index]]}。`),
-      '已经会的可直接使用；需要补的先讲必要基础；不确定的先做简短确认，不假定掌握。', ...(goal ? [`本次阅读目标：${goal}`] : [])].join('\n');
+    const context = contextFor(goal);
     if (Array.from(context).length > 2000) { error.textContent = '阅读目标太长，请缩短后再确认（本次基础与目标合计最多 2000 字）。'; return; }
     error.textContent = ''; progress.textContent = '正在保存本次选择…'; setBusy(true);
     try {
       await saveChoices(items.map((item, index) => ({ name: item.name, choice: selected[index] })));
       if (version !== generation) return;
-      confirmed = context; session = crypto.randomUUID(); savedSelection = [...selected]; savedGoal = goal; editing = false;
+      useSelection(context, goal);
     } catch (reason) { error.textContent = failure(reason); }
     finally { progress.textContent = ''; setBusy(false); render(); onChange(); }
   });

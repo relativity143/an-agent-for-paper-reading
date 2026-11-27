@@ -574,3 +574,19 @@ ul.field-list { list-style: none; padding-left: 0; }
 .field-list p { margin: 0 0 3px; }
 .source-line { font-size: 12.5px; color: var(--ink-soft); }
 
+
+/* PDF 公式转写（4.11 节）：顶栏的“公式”按钮和点开后的公式列表 */
+.chip-warn { border-color: var(--accent); color: var(--accent-ink); border-style: dashed; }
+.settings-check { display: flex; gap: 8px; align-items: flex-start; align-self: stretch; }
+.settings-check[hidden] { display: none; }
+.settings-check input { margin-top: 3px; flex: none; }
+.settings-check-text { display: flex; flex-direction: column; gap: 4px; }
+.equation-status { margin: 8px 0; }
+.equation-list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.equation-item { border: 1px solid var(--line-strong); border-radius: 8px; padding: 8px 12px; background: var(--card-bg); min-width: 0; }
+.equation-head { display: flex; gap: 10px; align-items: baseline; font-size: 13px; color: var(--ink-soft); }
+.equation-label { font-variant-numeric: tabular-nums; }
+.equation-math { overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
+button.equation-jump { margin: 0; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+button.equation-jump:hover { color: var(--navy); text-decoration-style: solid; }
+button.equation-jump:focus-visible { outline: 2px solid var(--navy); outline-offset: 2px; }
