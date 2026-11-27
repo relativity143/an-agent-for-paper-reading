@@ -69,13 +69,17 @@ function triangle(status, size) {
     + `<path d="M 14,2 L 2,23 L 15,28 Z" ${left}></path><path d="M 14,2 L 15,28 L 26,23 Z" ${right}></path>${badge}</svg>`;
 }
 
+// 模型偶尔把字段名当成概念名写进列表（例如导读的基础里出现过 assumes、unexpanded）。
+const FIELD_NAME = /^[a-z][a-z_]*$/;
+
 // 从概念记录和讲解历史算出图上的点、细线和路线。
+// 导读里的基础清单不上图：它常是分组标题，读者真正的选择已经由开场的基础清单写进了记录。
 function buildGraph(record, explanations) {
   const nodes = new Map(); // 小写名字 → {name, status, where, note, latest}
   const edges = new Map();
   const route = [];
   const add = (name, extra) => {
-    if (typeof name !== 'string' || !name.trim()) return null;
+    if (typeof name !== 'string' || !name.trim() || FIELD_NAME.test(name.trim())) return null;
     const id = key(name);
     if (!nodes.has(id)) nodes.set(id, { name: name.trim(), status: 'untouched', where: null, note: null, latest: false, step: null, ...extra });
     return id;
@@ -90,10 +94,7 @@ function buildGraph(record, explanations) {
   }
   let latest = [];
   for (const x of explanations) {
-    if (x.type === 'overview') {
-      for (const item of x.foundations || []) add(item && item.name);
-      continue;
-    }
+    if (x.type === 'overview') continue;
     const expanded = (x.concepts || []).map((c) => add(c && c.name)).filter(Boolean);
     // 这个概念最早是在主线的哪一步讲的：用来给地图分区。
     const step = x.progress && Number.isInteger(x.progress.step) ? x.progress.step : null;
@@ -104,14 +105,26 @@ function buildGraph(record, explanations) {
     for (let i = 1; i < expanded.length; i += 1) link(expanded[i - 1], expanded[i]);
     const anchor = expanded[expanded.length - 1] || assumed[assumed.length - 1];
     for (const m of mentioned) link(anchor, m);
-    // 路线只走真的讲过的概念（在记录里的）。
+    // 路线只走真的讲过的概念（在记录里的），每个概念只在第一次讲到时经过一次，不来回折返。
     for (const c of expanded) {
-      if (nodes.get(c).status !== 'untouched' && route[route.length - 1] !== c) route.push(c);
+      if (nodes.get(c).status !== 'untouched' && !route.includes(c)) route.push(c);
     }
     if (expanded.length) latest = expanded;
   }
   for (const id of latest) nodes.get(id).latest = true;
-  return { nodes, edges: [...edges.values()], route };
+  // “你在这里”：最近一轮讲解里最后一个记进记录的概念。
+  const here = [...latest].reverse().find((id) => nodes.get(id).status !== 'untouched') || route[route.length - 1];
+  // 路线已经连着的两点不再画细线。
+  const onRoute = new Set(route.slice(1).map((id, i) => [id, route[i]].sort().join('\n')));
+  return { nodes, edges: [...edges.values()].filter(([a, b]) => !onRoute.has([a, b].sort().join('\n'))), route, here };
+}
+
+// 只留要画的点：提到过、没展开的词默认收起，连到它们的细线也不画。
+function visible(graph, showMentioned) {
+  if (showMentioned) return graph;
+  const nodes = new Map([...graph.nodes].filter(([, node]) => node.status !== 'untouched'));
+  return { nodes, edges: graph.edges.filter(([a, b]) => nodes.has(a) && nodes.has(b)), route: graph.route,
+    here: graph.here, hidden: graph.nodes.size - nodes.size };
 }
 
 // 名字决定的伪随机数：同一个概念每次算出来的初始位置一样。
@@ -176,6 +189,10 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
   const addNoteButton = document.getElementById('map-add-note');
   const retryButton = document.getElementById('map-save-retry');
   const reloadButton = document.getElementById('map-reload');
+  const showMentionedButton = document.getElementById('map-mentioned');
+  // 提到过、没展开的词默认收起；读者的选择记在浏览器里。
+  let showMentioned = false;
+  try { showMentioned = localStorage.getItem('paperread-map-mentioned') === '1'; } catch { /* 读不到就收起 */ }
   let layout = { version: 0, nodes: [], notes: [] };
   let positions = new Map(); // 小写名字 → {x, y}
   let names = new Map();     // 小写名字 → 保存时用的名字
@@ -326,7 +343,11 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
   function draw() {
     const current = record();
     if (!current) return;
-    const graph = buildGraph(current, explanations());
+    const full = buildGraph(current, explanations());
+    const graph = visible(full, showMentioned);
+    showMentionedButton.hidden = !showMentioned && !graph.hidden;
+    showMentionedButton.textContent = showMentioned ? '收起提到过的词' : `显示提到过的词（${graph.hidden}）`;
+    showMentionedButton.setAttribute('aria-pressed', String(showMentioned));
     for (const [id, node] of graph.nodes) names.set(id, node.name);
     const added = placeNew(graph, positions);
 
@@ -349,7 +370,7 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
 
     const layer = el('div', 'map-layer');
     const regions = el('div', 'map-regions');
-    const here = graph.route[graph.route.length - 1];
+    const here = graph.here;
     const drawn = []; // 每个三角：{id, node, item, label, size}
 
     // 分区标题：同一步里讲的概念（两个以上）上方写这一步的名字。跟着三角的位置算，不保存。
@@ -362,14 +383,35 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
         groups.get(entry.node.step).push(positions.get(entry.id));
       }
       const titles = [];
-      for (const [step, spots] of groups) {
-        if (spots.length < 2) continue;
+      const filled = [...groups].filter(([, spots]) => spots.length >= 2);
+      // 只讲到一步时，整张图都是这一步，标题不提供信息，反而压着标签。
+      stage.classList.toggle('map-has-regions', filled.length >= 2);
+      if (filled.length < 2) { regions.replaceChildren(); return; }
+      // 标题放在这一组的上方或下方，选压着三角和标签最少的那边。
+      // 标签的 left/top 是 arrangeLabels 按地图坐标设好的、相对三角的偏移；offsetWidth 不受缩放影响。
+      const obstacles = drawn.flatMap((entry) => {
+        const spot = positions.get(entry.id);
+        const boxes = [{ x: spot.x - entry.size / 2, y: spot.y - entry.size, w: entry.size, h: entry.size }];
+        if (!entry.item.classList.contains('map-quiet')) {
+          boxes.push({ x: spot.x + (parseFloat(entry.label.style.left) || 0), y: spot.y + (parseFloat(entry.label.style.top) || 0),
+            w: entry.label.offsetWidth, h: entry.label.offsetHeight });
+        }
+        return boxes;
+      });
+      const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x))
+        * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+      for (const [step, spots] of filled) {
         const text = names.get(step);
-        const label = el('div', 'map-region', Array.from(text).length > 14 ? `${Array.from(text).slice(0, 14).join('')}…` : text);
-        const x = spots.reduce((sum, p) => sum + p.x, 0) / spots.length;
-        const y = Math.min(...spots.map((p) => p.y)) - 92;
-        label.style.left = `${Math.min(WIDTH - 220, Math.max(180, x))}px`;
-        label.style.top = `${Math.max(120, y)}px`;
+        const short = Array.from(text).length > 14 ? `${Array.from(text).slice(0, 14).join('')}…` : text;
+        const label = el('div', 'map-region', short);
+        const x = Math.min(WIDTH - 220, Math.max(180, spots.reduce((sum, p) => sum + p.x, 0) / spots.length));
+        const w = Array.from(short).length * 30;
+        const choices = [Math.min(...spots.map((p) => p.y)) - 92, Math.max(...spots.map((p) => p.y)) + 44]
+          .map((y) => Math.min(HEIGHT - 40, Math.max(120, y)));
+        const cost = (y) => obstacles.reduce((sum, box) => sum + overlap({ x: x - w / 2, y, w, h: 30 }, box), 0);
+        const y = cost(choices[1]) < cost(choices[0]) ? choices[1] : choices[0];
+        label.style.left = `${x}px`;
+        label.style.top = `${y}px`;
         titles.push(label);
       }
       regions.replaceChildren(...titles);
@@ -475,7 +517,7 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
   function legend() {
     const box = el('div', 'map-legend');
     box.append(el('h3', '', '图例'));
-    for (const [state, text] of [['known', '已经会：实心'], ['explained', '讲过：只有轮廓'], ['unsure', '还不懂：带黄色问号'], ['untouched', '还没碰过：小而半透明']]) {
+    for (const [state, text] of [['known', '已经会：实心'], ['explained', '讲过：只有轮廓'], ['unsure', '还不懂：带黄色问号'], ['untouched', '提到过、没展开：小而半透明，默认收起']]) {
       const row = el('div', `map-legend-row map-${state}`);
       row.innerHTML = triangle(state, 20);
       row.append(el('span', '', text));
@@ -485,7 +527,7 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
     thin.append(el('span', 'map-legend-thin'), el('span', '', '细线：在同一轮讲解里一起出现'));
     const thick = el('div', 'map-legend-row');
     thick.append(el('span', 'map-legend-thick'), el('span', '', '粗线：这篇论文走过的路'));
-    const region = el('div', 'map-legend-row');
+    const region = el('div', 'map-legend-row map-legend-region-row');
     region.append(el('span', 'map-legend-region', '大字'), el('span', '', '这些概念是在主线的哪一步讲的'));
     box.append(thin, thick, region);
     return box;
@@ -591,6 +633,11 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
   });
   window.addEventListener('beforeunload', (event) => {
     if (dirty || saving) { event.preventDefault(); event.returnValue = ''; }
+  });
+  showMentionedButton.addEventListener('click', () => {
+    showMentioned = !showMentioned;
+    try { localStorage.setItem('paperread-map-mentioned', showMentioned ? '1' : '0'); } catch { /* 下次回到默认 */ }
+    if (loaded === paper() && !loading) draw();
   });
   new ResizeObserver(fit).observe(frame);
 

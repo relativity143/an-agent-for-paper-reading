@@ -593,3 +593,5 @@ button.equation-jump:focus-visible { outline: 2px solid var(--navy); outline-off
 
 /* 讲解文字里的行间公式（$$…$$ 或 \[…\]）：放在段落里时独占一行，太宽可以横向滚动 */
 span.math-display { display: block; margin: 6px 0; text-align: center; overflow-x: auto; overflow-y: hidden; }
+/* 地图上没有分区标题时，图例里也不提“大字” */
+.map-stage:not(.map-has-regions) .map-legend-region-row { display: none; }
