@@ -1,5 +1,6 @@
 """Offline cancellation races and round-two HTTP contracts, no model calls."""
 import http.client
+import io
 import json
 import threading
 import unittest
@@ -170,7 +171,7 @@ class RoundTwoServiceTests(unittest.TestCase):
         self.app.cancel_task(first)
         self.assertFalse(self.app.get_task(second).cancellation.is_set())
         with self.assertRaises(RuntimeError):
-            self.app.update_settings({"backend": "claude"})
+            self.app.update_settings({"backend": "api", "model": "vendor/next"})
         release.set()
         self.assertEqual(list(self.app.task_events(second))[-1][1], "result")
         self.assertTrue(self.app.wait_closed(2))
@@ -316,6 +317,46 @@ class RoundTwoHTTPTests(unittest.TestCase):
             status, body = self.request("PUT", "/api/settings", {"timeout_seconds": 600, "model": None})
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body)["timeout_seconds"], 600)
+
+    def test_api_model_switch_updates_the_next_request_without_exposing_credentials(self):
+        api = {"base_url": "https://provider.invalid/v1", "api_key": "private-api-key",
+               "model_suggestions": ["vendor/model:free"], "response_format": "json_object",
+               "max_completion_tokens_by_model": {"vendor/model:free": 32_768}}
+        path = self.home / "config.json"
+        core.write_json(path, {"api": api, "custom": 42})
+        self.start_http()
+        for change in ({"backend": "api", "model": "vendor/model:free"}, {"model": "custom.v2"}):
+            model = change["model"]
+            status, body = self.request("PUT", "/api/settings", change)
+            self.assertEqual(status, 200, body)
+            self.assertNotIn(api["api_key"], body)
+            public = json.loads(body)
+            self.assertEqual(public["backend"], "api")
+            self.assertEqual(public["api"]["model"], model)
+            self.assertEqual(public["backends"][2]["model"], model)
+            self.assertEqual(public["backends"][2]["model_suggestions"], api["model_suggestions"])
+            self.assertEqual(json.loads(self.request("GET", "/api/settings")[1]), public)
+            self.assertEqual(core.read_json(path), {"backend": "api", "api": {**api, "model": model}, "custom": 42})
+            reply = {"choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}]}
+            with patch.object(self.app.backend.opener, "open", return_value=io.BytesIO(json.dumps(reply).encode())) as send:
+                self.assertEqual(self.app.backend.generate("Offline model switch", {"type": "object"}), {"ok": True})
+            outbound = send.call_args.args[0]
+            payload = json.loads(outbound.data)
+            self.assertEqual(payload["model"], model)
+            if model == "vendor/model:free":
+                self.assertEqual(payload["max_completion_tokens"], 32_768)
+            else:
+                self.assertNotIn("max_completion_tokens", payload)
+            self.assertEqual(outbound.get_header("Authorization"), "Bearer " + api["api_key"])
+            self.assertEqual(outbound.full_url, api["base_url"] + "/chat/completions")
+        before = path.read_bytes()
+        for change in ({"model": None}, {"model": "../private"}, {"model": api["api_key"]},
+                       {"api_key": "private-api-key"}, {"base_url": "https://example.invalid"},
+                       {"api": api}, {"model_suggestions": ["x"]}):
+            status, body = self.request("PUT", "/api/settings", change)
+            self.assertEqual(status, 400, change)
+            self.assertNotIn(api["api_key"], body)
+            self.assertEqual(path.read_bytes(), before)
 
     def test_pdf_equations_http_toggle_preserves_injected_backend_without_model_cli(self):
         self.start_http()

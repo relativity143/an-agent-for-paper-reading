@@ -49,9 +49,9 @@ class SettingsConfigTests(unittest.TestCase):
                                          "key_configured": True})
         self.assertEqual([item["name"] for item in public["backends"]], ["claude", "codex", "api"])
         for backend in public["backends"]:
-            fields = {"name", "available", "configured", "authenticated"}
-            if backend["name"] in ("claude", "codex"):
-                fields.update(("model", "model_suggestions"))
+            fields = {"name", "available", "configured", "authenticated", "model", "model_suggestions"}
+            if backend["name"] == "api":
+                fields.add("can_set_model")
             self.assertEqual(set(backend), fields)
             self.assertTrue(backend["available"])
             self.assertIsNone(backend["authenticated"])

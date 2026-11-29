@@ -17,13 +17,16 @@ import selectors
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from urllib import error, request
 
-from .config import Config, is_loopback_url
+from . import __version__
+from .config import Config
 
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 # Streaming protocols repeat envelopes and partial blocks around the answer.
@@ -32,7 +35,8 @@ MAX_PROMPT_BYTES = 2 * 1024 * 1024
 MAX_IMAGE_COUNT = 4
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_BATCH_BYTES = 16 * 1024 * 1024
-FIXED_REASONING_EFFORT = "high"
+CLI_REASONING_EFFORT = "high"
+API_REASONING_EFFORT = "medium"
 
 # Both public generate and the global CLI runner retain their test interfaces.
 _TASK_CONTEXT = threading.local()
@@ -238,10 +242,23 @@ def _cli_failure(output, name="模型命令行程序"):
         return f"{name}的服务暂时限流，请稍后重试，或检查服务商的额度。"
     if any(term in text for term in ("not logged in", "not authenticated", "authentication", "unauthorized",
                                      "invalid api key", "invalid_api_key", "login required", "please log in",
-                                     "please login", "token expired")) or re.search(r"\b(?:401|403)\b", text):
+                                     "please login", "token expired", "failed to authenticate")) or re.search(r"\b(?:401|403)\b", text):
         return f"{name}认证失败或无访问权限，请检查本机登录、自定义服务的凭据和模型权限后重试。"
     if any(term in text for term in ("unknown option", "unrecognized option", "unexpected argument", "unknown flag")):
         return f"{name}版本太旧或不支持所需参数，请更新后重试。"
+    if "error_max_structured_output_retries" in text:
+        return "模型多次未能返回符合要求的结构化结果，请重试或更换模型。"
+    gateway = re.search(r"\b(?:http|api error|status(?: code)?)[: ]+(502|503|504)\b"
+                        r"|\b(502 bad gateway|503 service unavailable|504 gateway time[- ]?out)\b", text)
+    if gateway:
+        status = (gateway.group(1) or gateway.group(2))[:3]
+        if status == "504":
+            return "模型网关等待上游服务响应超时（HTTP 504），请稍后重试。"
+        return f"模型服务或网关暂时不可用（HTTP {status}），请稍后重试。"
+    if any(term in text for term in ("econnrefused", "econnreset", "enotfound", "eai_again",
+                                     "unable to connect", "could not connect", "connection refused",
+                                     "connection reset", "connection error", "apiconnectionerror")):
+        return "连接模型服务失败，请检查本机网络、代理和模型服务地址，然后重试。"
     if any(term in text for term in ("timed out", "timeout")):
         return TIMEOUT_MESSAGE
     return f"{name}生成失败，请检查本机登录和网络；若指定了模型，模型名可能不对，请换一个或恢复默认。"
@@ -257,10 +274,13 @@ def _cli_error_diagnostic(event, depth=0):
         return " ".join(_cli_error_diagnostic(item, depth + 1) for item in event[:4])
     if not isinstance(event, dict):
         return ""
+    gateway_status = ""
     for key in ("api_error_status", "status_code", "status", "code"):
         value = event.get(key)
         if value in (401, 403, 429, "401", "403", "429"):
             return f"HTTP {value}"
+        if not gateway_status and value in (502, 503, 504, "502", "503", "504"):
+            gateway_status = f"HTTP {value}"
     # A provider's typed error is stronger evidence than its message.
     for key in ("code", "error_code", "type"):
         value = event.get(key)
@@ -270,17 +290,16 @@ def _cli_error_diagnostic(event, depth=0):
             return "rate_limit_error"
     nested = _cli_error_diagnostic(event.get("error"), depth + 1)
     if nested:
-        return nested
+        return f"{gateway_status} {nested}".strip()
+    if gateway_status:
+        return gateway_status
     return " ".join(_cli_error_diagnostic(event.get(key), depth + 1)
                     for key in ("code", "message", "result", "errors", "subtype"))
 
 
 def backend_summary(config: Config) -> dict:
     """Local installation/configuration checks only, with no network or auth probe."""
-    api_ready = bool(
-        config.api.base_url and config.api.model
-        and (config.api.api_key or is_loopback_url(config.api.base_url))
-    )
+    api_ready = config.api.connection_configured and bool(config.api.model)
     return {
         "selected": config.backend,
         "backends": [
@@ -499,7 +518,9 @@ def _run_cli(command: list[str], prompt: str, cwd: Path, timeout: float) -> byte
                             event = _json_object(line)
                         except BackendError:
                             continue
-                        if event.get("type") in ("error", "turn.failed") or event.get("is_error"):
+                        claude_error = (provider == "claude" and event.get("type") == "result"
+                                        and event.get("subtype", "success") != "success")
+                        if claude_error or event.get("type") in ("error", "turn.failed") or event.get("is_error"):
                             details = _cli_error_diagnostic(event).strip()
                             if details:
                                 diagnostic = details
@@ -646,7 +667,7 @@ class CLIBackend:
             "--tools", "", "--safe-mode", "--disable-slash-commands", "--no-session-persistence",
             "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
             "--permission-mode", "dontAsk", "--no-chrome",
-            "--effort", FIXED_REASONING_EFFORT,
+            "--effort", CLI_REASONING_EFFORT,
         ]
 
     @staticmethod
@@ -654,7 +675,7 @@ class CLIBackend:
         # read-only alone still permits reading user files. Disable the tool
         # surfaces separately, and ignore customization/rules from user config.
         overrides = {
-            "model_reasoning_effort": json.dumps(FIXED_REASONING_EFFORT),
+            "model_reasoning_effort": json.dumps(CLI_REASONING_EFFORT),
             "approval_policy": '"never"', "web_search": '"disabled"',
             "features.shell_tool": "false", "features.view_image": "false",
             "features.shell_snapshot": "false", "features.code_mode": "false",
@@ -859,12 +880,22 @@ class _CancellableHTTPSHandler(_CancellableHandler, request.HTTPSHandler):
         return self._open(_CancellableHTTPSConnection, req, context=self._context)
 
 
+def _api_https_handler():
+    # Some python.org macOS installations have no OpenSSL trust paths.
+    if sys.platform == "darwin" and "SSL_CERT_FILE" not in os.environ and "SSL_CERT_DIR" not in os.environ:
+        paths = ssl.get_default_verify_paths()
+        if not (paths.cafile or paths.capath) and Path("/etc/ssl/cert.pem").is_file():
+            context = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+            return _CancellableHTTPSHandler(context=context)
+    return _CancellableHTTPSHandler()
+
+
 def _api_failure(code):
     if code in (401, 403):
         return f"API 认证失败或没有访问权限（HTTP {code}），请检查本机配置中的 API 密钥和账号权限。"
     if code in (400, 404, 422):
         return (f"API 请求未被接受（HTTP {code}）；模型名可能不对，请检查模型、API 地址、响应格式，"
-                "以及模型是否支持固定的 high reasoning_effort。")
+                f"以及模型是否支持固定的 {API_REASONING_EFFORT} reasoning_effort。")
     if code in (408, 504):
         return TIMEOUT_MESSAGE
     if code == 429:
@@ -874,11 +905,29 @@ def _api_failure(code):
     return f"模型 API 暂时无法完成请求（HTTP {code}），请稍后重试或更换后端。"
 
 
+_API_REFUSAL_MESSAGE = "模型拒绝回答本轮问题。可以调整提问后重试。"
+
+
+def _check_api_completion(reason, refusal):
+    if reason == "content_filter":
+        raise BackendError("模型 API 报告本轮输出触发了内容过滤。可以调整提问后重试。")
+    if refusal or reason == "refusal":
+        raise BackendError(_API_REFUSAL_MESSAGE)
+    if reason in (None, "stop"):
+        return
+    if reason in ("length", "max_tokens"):
+        raise BackendError("模型 API 报告已达到输出长度上限，本轮讲解未完成。可缩小提问范围，或在本机 "
+                           "config.json 的 api.max_completion_tokens_by_model 中为当前模型设置更高的上限。")
+    if reason in ("tool_calls", "function_call"):
+        raise BackendError("模型请求了工具调用。请选择支持直接返回 JSON 讲解的模型。")
+    raise BackendError("模型 API 返回了无法识别的结束原因，请检查 API 兼容性或更换模型。")
+
+
 class APIBackend:
     def __init__(self, config: Config):
         self.config = config
         self.settings = config.api
-        self.opener = request.build_opener(_NoRedirect(), _CancellableHTTPHandler(), _CancellableHTTPSHandler())
+        self.opener = request.build_opener(_NoRedirect(), _CancellableHTTPHandler(), _api_https_handler())
         self.cancelled = threading.Event()
         self._scope_lock = threading.Lock()
         self._scopes = {}
@@ -901,7 +950,7 @@ class APIBackend:
         report_progress("starting")
         _check_input(prompt, schema)
         settings = self.settings
-        if not settings.base_url or not settings.model or not (settings.api_key or is_loopback_url(settings.base_url)):
+        if not settings.connection_configured or not settings.model:
             raise BackendError("请先在本机 config.json 中填写 API 的 base_url、model 和 api_key，再重试。")
         response_format = {"type": settings.response_format}
         if settings.response_format == "json_schema":
@@ -919,10 +968,16 @@ class APIBackend:
                 {"role": "user", "content": content},
             ],
             "response_format": response_format,
-            "reasoning_effort": FIXED_REASONING_EFFORT,
+            "reasoning_effort": API_REASONING_EFFORT,
             "stream": bool(getattr(_TASK_CONTEXT, "progress", None)),
         }
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        limit = settings.max_completion_tokens_by_model.get(settings.model)
+        if limit is not None:
+            payload["max_completion_tokens"] = limit
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": f"PaperRead/{__version__} (Python-urllib/{sys.version_info.major}.{sys.version_info.minor})",
+        }
         if settings.api_key:
             headers["Authorization"] = "Bearer " + settings.api_key
         endpoint = settings.base_url.rstrip("/") + "/chat/completions"
@@ -1085,8 +1140,7 @@ class APIBackend:
                 delta = choice.get("delta")
                 if not isinstance(delta, dict):
                     raise BackendError("模型 API 返回的流事件格式不正确，请检查 API 兼容性。")
-                if delta.get("refusal") or choice.get("finish_reason") not in (None, "stop"):
-                    raise BackendError("模型 API 未完成可用的讲解，请重试或更换模型。")
+                _check_api_completion(choice.get("finish_reason"), delta.get("refusal"))
                 if any(isinstance(delta.get(key), str) and delta[key] for key in ("reasoning_content", "reasoning")):
                     report_progress("thinking")
                 content = delta.get("content")
@@ -1114,7 +1168,7 @@ class APIBackend:
                 if not isinstance(part, dict):
                     break
                 if part.get("type") == "refusal":
-                    raise BackendError("模型 API 未完成可用的讲解，请重试或更换模型。")
+                    raise BackendError(_API_REFUSAL_MESSAGE)
                 if part.get("type") == "text":
                     if not isinstance(part.get("text"), str):
                         break
@@ -1130,8 +1184,7 @@ class APIBackend:
         try:
             choice = response["choices"][0]
             message = choice["message"]
-            if message.get("refusal") or choice.get("finish_reason") not in (None, "stop"):
-                raise BackendError("模型 API 未完成可用的讲解，请重试或更换模型。")
+            _check_api_completion(choice.get("finish_reason"), message.get("refusal"))
             return _json_object(APIBackend._answer_text(message["content"]), model_output=True)
         except (KeyError, IndexError, TypeError, AttributeError):
             raise BackendError("模型 API 返回的响应结构不正确，请检查 API 是否兼容或更换后端。") from None

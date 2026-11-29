@@ -15,6 +15,7 @@ class ValidationError(ValueError):
 
 
 _STATUSES = ["new", "known", "explained", "unsure"]
+_MAX_ENUMERATED_PDF_PAGES = 100
 _HTML_ID = re.compile(r"^[^\s\x00-\x1f\x7f<>\"'`#]+$")
 _PDF_LOCATION = re.compile(
     r"^(?:(?:PDF\s*)?第\s*([1-9][0-9]*)\s*页|"
@@ -61,14 +62,22 @@ def _next_point():
     return result
 
 
-def explanation_schema(kind: str) -> dict:
+def explanation_schema(kind: str, *, pdf_pages: int | None = None) -> dict:
     """Return the model-output JSON schema for ``overview`` or ``point``.
 
-    HTML/PDF mode and membership in the actual paper cannot be encoded by this
-    mode-independent schema; ``validate_explanation`` performs those checks.
+    For PDF point generation, pass the number of physical pages. Validation
+    uses the generic schema so previously accepted PDF labels remain readable.
     ``next`` may be null at the end, and progress counters may be unknown.
     """
     if kind == "point":
+        concept_reference = _text()
+        if pdf_pages is not None:
+            if type(pdf_pages) is not int or pdf_pages < 1:
+                raise ValueError("PDF page count must be a positive integer")
+            concept_reference["description"] = (
+                f"单个原文来源页，格式为 PDF 第 N 页，N 为 1 至 {pdf_pages} 的文件页序。")
+            if pdf_pages <= _MAX_ENUMERATED_PDF_PAGES:
+                concept_reference["enum"] = [f"PDF 第 {page} 页" for page in range(1, pdf_pages + 1)]
         result = _object({
             "type": {"type": "string", "const": "point"},
             "point": _text(),
@@ -84,7 +93,7 @@ def explanation_schema(kind: str) -> dict:
             "concepts": _array(_object({
                 "name": _text(),
                 "in_this_paper": _text(),
-                "in_this_paper_where": _array(_text(), minimum=1),
+                "in_this_paper_where": _array(concept_reference, minimum=1),
                 "itself": _text(),
                 "sources": _array(_object({"title": _text(), "url": _text()})),
             })),

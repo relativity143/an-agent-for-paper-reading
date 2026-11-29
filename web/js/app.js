@@ -11,6 +11,7 @@ import { createRecord } from './record.js';
 import { createLayout } from './layout.js';
 import { createMap } from './map.js';
 import { createEquations } from './equations.js';
+import { createGlossary } from './glossary.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -39,6 +40,7 @@ const state = {
 };
 
 const paperView = createPaperView(els.paper, els.paperPane);
+let glossaryView = null; // 顶栏的“术语表”，在概念记录建好之后创建
 // PDF 公式转写的状态和列表（4.11 节）。转写在任务里顺带做，所以每轮任务结束后重新读一次。
 const equations = createEquations({
   api: { getPaper: (p) => state.api.getPaper(p), getContent: (p) => state.api.getContent(p) },
@@ -105,6 +107,19 @@ const mapView = createMap({
     return target.page ? paperView.gotoPage(target.page) : paperView.flash(target.id);
   },
   openRecord: () => record.open(),
+});
+// 顶栏的“术语表”：打开最新一份回顾里的术语表，状态按现在的概念记录显示。
+glossaryView = createGlossary({
+  explanations: () => [...state.explanations.values()],
+  record: () => record.current(),
+  linkWhere: (root) => linkWhere(root),
+  jump(target) {
+    layoutView.showPaper();
+    if (target.dataset.loc) paperView.flash(target.dataset.loc);
+    else paperView.gotoPage(Number(target.dataset.page));
+  },
+  generate: () => requestExplanation({ mode: 'recap' }),
+  canGenerate: () => !els.stageBtn.hidden && !els.stageBtn.disabled,
 });
 
 function setStatus(text) {
@@ -218,6 +233,7 @@ function refreshButtons() {
   els.continueBtn.disabled = blocked || (mode === 'continue' && state.ended);
   els.stageBtn.hidden = !(state.api && (state.api.features || []).includes('stages') && hasOverview());
   els.stageBtn.disabled = blocked;
+  if (glossaryView) glossaryView.sync(!els.stageBtn.hidden);
   if (blocked) closeStageMenu();
   els.continueBtn.title = !readingContext.ready() ? '先查看本文所需基础，再确认哪些已经会、哪些需要补。'
     : !record.ready() ? '先确认上次读这篇时的记录。'
@@ -506,7 +522,7 @@ function describeFailure(error) {
       action: recoverActions(),
     };
   }
-  if (/超时|timed out/i.test(error.message || '')) {
+  if (error.kind === 'model' && /模型(?:生成)?超时/.test(error.message || '')) {
     return {
       message: '模型在限定的时间内没有答完，这一轮没有保存。可以再试一次，或者点右上角的模型后端，换一个模型、把时限调大（最大 600 秒）。',
       action: { label: '打开设置', run: () => state.manager.openSettings() },

@@ -453,7 +453,7 @@ a.library-item:hover { border-color: var(--line-strong); }
 .settings-field { display: flex; flex-direction: column; gap: 4px; }
 .settings-field[hidden] { display: none; }
 .settings-label { font-size: 13px; color: var(--ink-soft); }
-.settings-field input { font: inherit; padding: 6px 8px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--card-bg); color: inherit; max-width: 100%; }
+.settings-field input, .settings-field select { font: inherit; padding: 6px 8px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--card-bg); color: inherit; max-width: 100%; }
 .settings-field input[type="number"] { width: 8em; }
 .pending-stop { margin-top: 8px; }
 .api-box { padding: 12px; border: 1px dashed var(--line); border-radius: 6px; }
@@ -595,3 +595,10 @@ button.equation-jump:focus-visible { outline: 2px solid var(--navy); outline-off
 span.math-display { display: block; margin: 6px 0; text-align: center; overflow-x: auto; overflow-y: hidden; }
 /* 地图上没有分区标题时，图例里也不提“大字” */
 .map-stage:not(.map-has-regions) .map-legend-region-row { display: none; }
+/* 地图：指着一个概念时，和它没有关系的概念淡下去 */
+.map-node.map-dim { opacity: 0.35; transition: opacity 0.15s; }
+/* 术语表对话框：表格比一般对话框宽一些 */
+.dialog.dialog-wide { width: min(960px, calc(100vw - 32px)); max-width: none; }
+.glossary-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.glossary-head .hint { margin: 0; }
+.glossary-table { margin-top: 12px; }

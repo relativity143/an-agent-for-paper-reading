@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
+from server.backends import BackendError, InvalidModelOutput
 from server.service import Application, core, outline_steps
 
 PAPER = "2601.00001v1"
@@ -154,6 +155,39 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(len(self.app.history(PAPER)), 1)
         self.assertEqual(len(self.store.log_show(PAPER, last=0)), 1)
         self.assertIn("未保存", error)
+
+    def test_point_repairs_malformed_json_once_without_echoing_model_text(self):
+        self.display_overview()
+        self.backend.responses = [InvalidModelOutput("PRIVATE_MODEL_OUTPUT"), point()]
+        request = {"mode": "ask", "question": "Why this term?", "where": "S1.p1"}
+        _, kind, result = self.run_turn(request)
+        self.assertEqual(kind, "result")
+        self.assertEqual(result["asked"]["question"], request["question"])
+        self.assertEqual(len(self.backend.prompts), 3)  # Overview, point, corrected point.
+        original, corrected = self.backend.prompts[-2:]
+        self.assertTrue(corrected.startswith(original))
+        self.assertIn("JSON", corrected[len(original):])
+        self.assertNotIn("PRIVATE_MODEL_OUTPUT", corrected)
+
+    def test_overview_shares_one_repair_between_schema_and_malformed_json(self):
+        self.backend.responses = [{}, InvalidModelOutput("PRIVATE_MODEL_OUTPUT"), overview()]
+        _, kind, error = self.run_turn()
+        self.assertEqual(kind, "error")
+        self.assertEqual(len(self.backend.prompts), 2)
+        self.assertIn("未保存", error)
+        self.assertNotIn("PRIVATE_MODEL_OUTPUT", error)
+        self.assertEqual(self.app.history(PAPER), [])
+
+    def test_backend_failures_do_not_trigger_format_repair(self):
+        for message in ("认证失败", "请求超时", "连接中断"):
+            with self.subTest(message=message):
+                self.backend.prompts.clear()
+                self.backend.responses = [BackendError(message), overview()]
+                _, kind, error = self.run_turn()
+                self.assertEqual(kind, "error")
+                self.assertIn(message, error)
+                self.assertEqual(len(self.backend.prompts), 1)
+                self.assertEqual(self.app.history(PAPER), [])
 
     def test_legacy_known_and_unsure_remain_unchanged_on_display(self):
         self.display_overview()

@@ -129,6 +129,44 @@ class CLIProgressTests(unittest.TestCase):
                 backend._run_cli([sys.executable, "-c", code, "--json-schema", "{}", "stream-json"], "", cwd, 5)
             self.assertNotIn("限流", str(caught.exception))
 
+    def test_claude_terminal_errors_explain_the_cause_without_exposing_provider_text(self):
+        backend = backends.CLIBackend(Config(home=Path("/unused")), "claude")
+        cases = [
+            ({"api_error_status": 502}, "HTTP 502"),
+            ({"error": {"status_code": "503"}}, "HTTP 503"),
+            ({"result": "API Error: 504 Gateway Timeout"}, "HTTP 504"),
+            ({"result": "502 Bad Gateway"}, "HTTP 502"),
+            ({"result": "Unable to connect to API (ECONNREFUSED)"}, "连接模型服务失败"),
+            ({"result": "Connection error."}, "连接模型服务失败"),
+            ({"subtype": "error_max_structured_output_retries"}, "结构化结果"),
+            ({"api_error_status": 401, "result": "502 Bad Gateway"}, "认证"),
+            ({"api_error_status": 429, "result": "504 Gateway Timeout"}, "限流"),
+            ({"result": "Failed to authenticate."}, "认证"),
+        ]
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                event = {"type": "result", "is_error": True, "errors": [PRIVATE], **fields}
+                with self.assertRaisesRegex(backends.BackendError, expected) as caught:
+                    backend._parse_output(json.dumps(event).encode(), claude_stream=True)
+                self.assertNotIn(PRIVATE, str(caught.exception))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX CLI support")
+    def test_nonzero_claude_exit_uses_structured_retry_error_subtype(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            backend = backends.CLIBackend(Config(home=cwd), "claude")
+            terminal = {"type": "result", "subtype": "error_max_structured_output_retries",
+                        "is_error": False, "errors": [PRIVATE]}
+            script = (
+                "import sys; "
+                f"print({json.dumps(terminal)!r}); "
+                "sys.stderr.write('connection error'); sys.exit(1)"
+            )
+            with self.assertRaisesRegex(backends.BackendError, "结构化结果") as caught:
+                backend._run_cli([sys.executable, "-c", script, "--json-schema", "{}", "stream-json"],
+                                 "", cwd, 5)
+            self.assertNotIn(PRIVATE, str(caught.exception))
+
 
 class StreamResponse(io.BytesIO):
     headers = {"Content-Type": "text/event-stream; charset=utf-8"}
@@ -160,6 +198,39 @@ class APIProgressTests(unittest.TestCase):
             self.assertEqual(self.backend.generate(PRIVATE, {}), {"answer": "答"})
         self.assertTrue(json.loads(self.backend.opener.open.call_args.args[0].data)["stream"])
         self.assertEqual(phases, ["starting", "waiting", "thinking", "generating", "validating"])
+
+    def test_api_finish_diagnostics_are_specific_private_and_do_not_replay(self):
+        content = {"content": json.dumps({"answer": PRIVATE})}
+        cases = [
+            ("length", content, "输出长度上限"),
+            ("max_tokens", content, "输出长度上限"),
+            ("content_filter", content, "内容过滤"),
+            ("refusal", content, "拒绝"),
+            ("stop", {**content, "refusal": PRIVATE}, "拒绝"),
+            ("stop", {"content": [{"type": "refusal", "refusal": PRIVATE}]}, "拒绝"),
+            ("tool_calls", content, "工具调用"),
+            ("function_call", content, "工具调用"),
+            (PRIVATE, content, "无法识别的结束原因"),
+            ({"private": PRIVATE}, content, "无法识别的结束原因"),
+        ]
+        for reason, answer, expected in cases:
+            response = {"choices": [{"finish_reason": reason, "message": answer}]}
+            for stream, wire in ((False, io.BytesIO(json.dumps(response).encode())),
+                                 (True, StreamResponse(event(answer, reason)))):
+                with self.subTest(reason=reason, stream=stream, expected=expected):
+                    self.backend.opener.open.reset_mock()
+                    self.backend.opener.open.return_value = wire
+                    with self.assertRaisesRegex(backends.BackendError, expected) as caught:
+                        self.backend.generate(PRIVATE, {})
+                    self.assertNotIn(PRIVATE, str(caught.exception))
+                    self.backend.opener.open.assert_called_once()
+
+    def test_nonstream_completion_accepts_legacy_missing_reason_and_stop(self):
+        for fields in ({}, {"finish_reason": None}, {"finish_reason": "stop"}):
+            with self.subTest(fields=fields):
+                choice = {**fields, "message": {"content": '{"answer":1}'}}
+                self.backend.opener.open.return_value = io.BytesIO(json.dumps({"choices": [choice]}).encode())
+                self.assertEqual(self.backend.generate(PRIVATE, {}), {"answer": 1})
 
     def test_incomplete_refused_or_oversized_stream_never_becomes_a_result(self):
         for data in (event({"content": "{}"}), event({"content": "{}"}, "length"),

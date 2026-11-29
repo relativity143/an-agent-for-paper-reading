@@ -22,6 +22,7 @@ const initial = { version: 3, concepts: [
 let record = structuredClone(initial), cached = false, prereqMode = 'normal', explanationMode = 'normal';
 let saveMode = 'normal', cancelFails = false, receiptFails = false, pending = null, history = [{ ...samples[0], id: 'history-overview' }];
 const requests = [], saves = [], preparations = [], writes = [], tasks = new Map(), browserErrors = [];
+const gatewayTimeout = '模型后端未完成本轮：模型网关等待上游服务响应超时（HTTP 504），请稍后重试。';
 let taskNumber = 0;
 const browser = await chromium.launch({ executablePath: process.env.CHROME_EXECUTABLE || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--paperread-reading-context-test'] });
 console.log(`临时测试浏览器已启动（测试 PID ${process.pid}）。`);
@@ -93,7 +94,7 @@ try {
       let release;
       const held = explanationMode === 'hold' ? new Promise(resolve => { release = resolve; }) : null;
       tasks.set(task, { kind: 'explain', mode: explanationMode, result, held, release });
-      if (!held && explanationMode !== 'timeout') history.push(result);
+      if (!held && !['timeout', 'gateway-timeout'].includes(explanationMode)) history.push(result);
       return json({ task });
     }
     if (pathname.endsWith('/cancel')) {
@@ -111,7 +112,7 @@ try {
     if (pathname.endsWith('/events')) {
       const task = tasks.get(pathname.split('/')[3]);
       const stream = body => route.fulfill({ status: 200, contentType: 'text/event-stream', body });
-      const backend = task.kind === 'prepare' ? 'claude' : 'codex';
+      const backend = (task.kind === 'prepare' || task.mode === 'gateway-timeout') ? 'claude' : 'codex';
       const activity = phase => `event: model_status\ndata: ${JSON.stringify({ backend, phase, ignored: '内容不得显示' })}\n\n`;
       if (task.mode === 'disconnect') {
         task.connections = (task.connections || 0) + 1;
@@ -124,7 +125,9 @@ try {
         if (task.connections === 2) return stream('id: 2\nevent: status\ndata: 正在修正一次。\n\n' + activity('generating'));
         assert.equal(task.connections, 3, '重连使用同一个任务');
       }
-      if (task.mode === 'timeout') return stream(activity('waiting') + activity('processing') + 'event: error\ndata: 模型超时\n\n');
+      if (task.mode === 'timeout') return stream(activity('waiting') + activity('processing') +
+        'event: error\ndata: 模型后端未完成本轮：模型生成超时，请重试、选择更快的模型，或在本机配置中增加 timeout_seconds。\n\n');
+      if (task.mode === 'gateway-timeout') return stream(activity('thinking') + `event: error\ndata: ${gatewayTimeout}\n\n`);
       if (task.mode === 'fail') return stream(activity('thinking') + 'event: error\ndata: 基础分析失败\n\n');
       if (task.held) await task.held;
       if (task.kind === 'prepare' && task.mode === 'normal') cached = true;
@@ -264,12 +267,21 @@ try {
   assert.ok(Object.keys(storage.local).every(key => ['paperread-view', 'paperread-split'].includes(key)), 'only existing layout preferences may persist, never prerequisite choices');
   assert.ok(writes.every(body => !Object.hasOwn(body, 'reading_context') && !Object.hasOwn(body, 'reading_session')));
 
-  explanationMode = 'timeout';
-  await page.locator('#stage-btn').click(); await page.getByRole('menuitem', { name: /回顾与术语表/ }).click();
-  await page.locator('.card-error').waitFor(); await waitIdle();
-  assert.match(await page.locator('.card-error').textContent(), /最后模型状态：Codex 已开始处理，等待输出 · 用时/);
-  assert.equal(await page.locator('.task-activity').count(), 0);
-  assert.equal(await page.locator('#status').textContent(), '');
+  for (const [mode, lastActivity] of [
+    ['timeout', 'Codex 已开始处理，等待输出'], ['gateway-timeout', 'Claude Code 正在思考'],
+  ]) {
+    explanationMode = mode;
+    await page.locator('#stage-btn').click(); await page.getByRole('menuitem', { name: /回顾与术语表/ }).click();
+    const card = page.locator('.card-error');
+    await card.waitFor(); await waitIdle();
+    const message = await card.locator('p').first().textContent();
+    if (mode === 'timeout') assert.match(message, /模型在限定的时间内没有答完/);
+    else assert.equal(message, gatewayTimeout);
+    assert.equal(await card.getByRole('button', { name: '打开设置' }).count(), mode === 'timeout' ? 1 : 0);
+    assert.ok((await card.locator('.status').textContent()).includes(`最后模型状态：${lastActivity} · 用时`));
+    assert.equal(await page.locator('.task-activity').count(), 0);
+    assert.equal(await page.locator('#status').textContent(), '');
+  }
 
   cached = false; prereqMode = 'fail'; await page.goto(`https://reading.test/?paper=${paper}`); await waitIdle();
   await prepare.click(); await waitIdle(); assert.equal(await input.isVisible(), false); assert.equal(await next.isDisabled(), true);
@@ -346,8 +358,92 @@ try {
 
   await page.goto('https://reading.test/?paper=another-paper'); await input.waitFor(); await waitIdle();
   assert.equal(await page.locator('.prerequisite-item input:checked').count(), 0); assert.equal(await next.isDisabled(), true);
+  await checkApiModelSettings(page);
   await page.goto('https://reading.test/?mock=1'); await page.locator('.card[data-id]').waitFor();
   assert.equal(await page.locator('#reading-context').isVisible(), false);
   assert.deepEqual(browserErrors, []);
-  console.log('PASS: prerequisite-first/cache, explicit and legacy assessment restore, partial assessment after a record edit, no implicit knowledge, preserved sources/unlisted records, old-record edit/clear, versioned save/409/failure, context/session/receipts/cancel, native SSE progress/reconnect, timeout detail, reopen/mobile/map/settings/library/static mock.');
+  console.log('PASS: prerequisite-first/cache, explicit and legacy assessment restore, partial assessment after a record edit, no implicit knowledge, preserved sources/unlisted records, old-record edit/clear, versioned save/409/failure, context/session/receipts/cancel, native SSE progress/reconnect, timeout detail, reopen/mobile/map/settings/API model choices/custom/legacy/library/static mock.');
 } finally { await browser.close(); console.log('本次临时测试浏览器已关闭。'); }
+
+async function checkApiModelSettings(page) {
+  const codex = { name: 'codex', available: true, model: 'test-model' };
+  const api = { name: 'api', available: true, can_set_model: true, model: 'first',
+    model_suggestions: ['first', 'provider/second', 'third'] };
+  const settings = { backend: 'api', backends: [codex, api],
+    api: { base_url: 'https://gateway.example/v1', model: api.model, key_configured: true } };
+  const settingsWrites = [];
+  const endpoint = '**/api/settings';
+  await page.route(endpoint, async route => {
+    if (route.request().method() === 'PUT') {
+      const changes = route.request().postDataJSON();
+      settingsWrites.push(changes);
+      if ('backend' in changes) settings.backend = changes.backend;
+      if ('pdf_equations' in changes) settings.pdf_equations = changes.pdf_equations;
+      if ('model' in changes) {
+        api.model = settings.api.model = changes.model;
+        api.available = true;
+      }
+    }
+    return route.fulfill({ json: settings });
+  });
+  const chip = page.locator('#mode-chip');
+  const dialog = page.locator('#settings-dialog');
+  const select = dialog.getByRole('combobox', { name: 'API 模型', exact: true });
+  const custom = dialog.getByLabel('自定义模型 ID');
+  const save = dialog.getByRole('button', { name: '保存', exact: true });
+  const status = dialog.getByRole('status');
+  const close = () => dialog.locator('[data-close]').click();
+  const saveChanges = async () => {
+    await Promise.all([page.waitForResponse(r => r.url().endsWith('/api/settings') && r.request().method() === 'PUT'), save.click()]);
+    await status.filter({ hasText: '已保存' }).waitFor();
+  };
+
+  await chip.click(); await select.waitFor();
+  assert.equal(await select.inputValue(), 'first');
+  assert.deepEqual(await select.locator('option').allTextContents(), ['first', 'provider/second', 'third', '自定义模型…']);
+  await select.selectOption('provider/second'); await saveChanges();
+  assert.deepEqual(settingsWrites.at(-1), { backend: 'api', model: 'provider/second' });
+  assert.match(await chip.textContent(), /provider\/second/);
+
+  await select.selectOption({ label: '自定义模型…' });
+  await custom.fill('provider/third/invalid'); await save.click();
+  await status.filter({ hasText: '每段' }).waitFor();
+  assert.equal(settingsWrites.length, 1);
+  await custom.fill('provider/new-v2:fast');
+  await dialog.locator('[value="codex"]').check(); await dialog.locator('[value="api"]').check();
+  assert.equal(await custom.inputValue(), 'provider/new-v2:fast');
+  await saveChanges(); await close(); await chip.click(); await select.waitFor();
+  assert.equal(await select.inputValue(), 'provider/new-v2:fast', 'unlisted saved ID stays selected after reopening');
+  assert.deepEqual(settingsWrites.at(-1), { backend: 'api', model: 'provider/new-v2:fast' });
+  await close();
+
+  settings.backend = 'codex'; api.available = false; api.model = settings.api.model = '';
+  await chip.click(); await dialog.locator('[value="api"]').check(); await save.click();
+  await status.filter({ hasText: '请选择 API 模型' }).waitFor();
+  assert.equal(settingsWrites.length, 2);
+  await select.selectOption('third'); await saveChanges();
+  assert.deepEqual(settingsWrites.at(-1), { backend: 'api', model: 'third' });
+  await close();
+
+  // A configured model hidden by the service survives a save unchanged.
+  api.model = null; settings.api.model = '';
+  await chip.click(); await select.waitFor();
+  assert.equal(await select.locator('option:checked').textContent(), '沿用已配置的模型');
+  await saveChanges(); assert.deepEqual(settingsWrites.at(-1), { backend: 'api' }); await close();
+
+  api.available = false; api.can_set_model = false; settings.pdf_equations = true;
+  await chip.click(); await dialog.locator('.api-details').waitFor();
+  assert.equal(await dialog.locator('[value="api"]').isDisabled(), true);
+  assert.equal(await select.isVisible(), false);
+  await dialog.getByRole('checkbox').uncheck(); await saveChanges();
+  assert.deepEqual(settingsWrites.at(-1), { pdf_equations: false }); await close();
+  api.available = true; delete settings.pdf_equations;
+
+  delete api.model; delete api.model_suggestions; delete api.can_set_model; settings.api.model = 'legacy-model';
+  await chip.click(); await dialog.locator('.api-details').waitFor();
+  assert.equal(await select.isVisible(), false);
+  assert.equal(await custom.isVisible(), false);
+  assert.match(await dialog.locator('.api-details').textContent(), /legacy-model/);
+  await saveChanges(); assert.deepEqual(settingsWrites.at(-1), { backend: 'api' }); await close();
+  await page.unroute(endpoint);
+}

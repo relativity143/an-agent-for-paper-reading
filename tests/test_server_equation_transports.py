@@ -138,7 +138,7 @@ class EquationTransportTests(unittest.TestCase):
         req = self.api.opener.open.call_args.args[0]
         self.assertEqual(req.full_url, "https://example.invalid/v1/chat/completions")
         body = json.loads(req.data)
-        self.assertEqual(body["reasoning_effort"], "high")
+        self.assertEqual(body["reasoning_effort"], "medium")
         self.assertNotIn("tools", body)
         self.assertEqual(body["response_format"]["json_schema"]["schema"], SCHEMA)
         self.assertNotIn(KEY, str(body))

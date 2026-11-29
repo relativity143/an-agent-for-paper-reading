@@ -17,7 +17,7 @@ import uuid
 from urllib.parse import urlsplit
 
 from . import __version__
-from .backends import (BackendError, create_backend, backend_summary,
+from .backends import (BackendError, InvalidModelOutput, create_backend, backend_summary,
                        TaskCancellation, cancellation_context, progress_context)
 from .config import load_config
 from .settings import public_settings, prepare_settings_change
@@ -852,6 +852,10 @@ class Application:
                    "outline_steps": outline_steps(path / "outline.md"), "source_url": public_source_url(data),
                    "references": data.get("references", []), "pdf_pages": pages, "paper_text": text}
         rules = (SKILL / "references" / "explain-rules.md").read_text(encoding="utf-8")
+        if pdf and kind == "point":
+            rules += ("\nPDF 的 concepts[].in_this_paper_where 是来源页数组。逐页核对原文，每项只写"
+                      "“PDF 第 N 页”，N 取文件页序；跨页时每页单列一项。式号、段落名和具体内容"
+                      "写在 in_this_paper 的讲解正文。只列有原文依据的页，不要猜测页码。\n")
         template = (SKILL / "references" / "output-template.md").read_text(encoding="utf-8").split("## 第一部分回顾")[0]
         prompt = """你是论文基础补全助手。只返回一个符合给定 schema 的 JSON 对象，不执行任何工具。
 先讲必要的领域基础与基本术语，再回到原文；每个概念先说明在本文中的作用，再给简单图像、结论与必要推导。
@@ -974,6 +978,8 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                         raise ValueError("当前主线已讲完。可以选中原文提问，或使用读完之后的阶段。")
             task.emit("status", "按本次说明核对原文，整理必要基础。")
             source = self._read_source(path, data, for_generation=True, requested_page=effective.get("page"))
+            claude_pdf_point = (self.backend_info.get("backend") == "claude"
+                               and kind == "point" and source.pages is not None)
 
             def build():
                 if stage_mode:
@@ -994,12 +1000,16 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                     if self.closed:
                         raise ValueError("服务正在关闭，本轮已取消。")
                 _check_prompt_length(prompt, "修正提示超过上下文上限，本轮未保存。", pdf=pages is not None)
-                schema = stages.schema(kind) if stage_mode else explanation_schema(kind)
-                raw = self._call_model(task, backend, prompt, schema)
+                schema = stages.schema(kind) if stage_mode else explanation_schema(kind, pdf_pages=pages)
+                try:
+                    raw = self._call_model(task, backend, prompt, schema)
+                except InvalidModelOutput:
+                    # A completed, unparseable reply follows the same repair path as a non-object.
+                    raw = None
                 task.cancellation.check()
                 try:
                     if not isinstance(raw, dict):
-                        raise ValueError("输出必须是对象。")
+                        raise ValueError("输出必须是有效的 JSON 对象。")
                     value = dict(raw, id=uuid.uuid4().hex, paper=path.name)
                     value.pop("asked", None)
                     if value.get("type") != kind:
@@ -1012,14 +1022,28 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                     else:
                         result = validate_explanation(value, paper=path.name, valid_ids=source_ids(data), pdf=pages is not None)
                         self._check_result(result, effective, state, data, pages, record=record)
-                    source.check_quotes(result)
-                    break
+                    repair = source.prepare_quote_repair(result) if claude_pdf_point and not attempt else None
+                    if repair is None:
+                        source.check_quotes(result)
                 except ValueError as error:
                     if attempt:
-                        raise ValueError("模型连续两次返回缺栏或无法定位的讲解，本轮未保存。") from error
+                        raise ValueError("模型输出连续两次未通过格式、字段或原文定位校验，本轮未保存。") from error
                     # Validation messages contain field names, never raw model text.
                     prompt += "\n上次输出校验未通过：" + str(error) + "。请按提供的真实材料修正，输出完整对象。"
                     task.emit("status", "讲解结构或定位不完整，正在修正一次。")
+                    continue
+                if repair is not None:
+                    # This call uses the one repair attempt. Only quote strings can change.
+                    task.cancellation.check()
+                    task.emit("status", "讲解已生成，正在原页核对引文。")
+                    try:
+                        patch = self._call_model(task, backend, repair.prompt, repair.schema)
+                        task.cancellation.check()
+                        result = repair.apply(result, patch)
+                        source.check_quotes(result)
+                    except (InvalidModelOutput, ValueError) as error:
+                        raise ValueError("Claude 未能用指定页的原文核实讲解引文，本轮未保存。") from error
+                break
             result["asked"] = ({name: effective.get(name) for name in ("quote", "question", "where", "page")}
                                if kind == "point" and effective["mode"] == "ask" else None)
             with core.file_lock(path / ".agent.lock"), self.lock:

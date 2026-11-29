@@ -11,12 +11,13 @@ import time
 from urllib.parse import unquote, urlsplit
 
 from .backends import backend_summary
-from .config import (Config, ConfigError, config_from_data, read_config,
-                     validate_cli_model, validate_pdf_equations, validate_timeout)
+from .config import (Config, ConfigError, config_from_data, is_public_api_model, read_config,
+                     validate_pdf_equations, validate_timeout)
 
 
 def public_settings(config: Config, selected: str | None = None, *, running: Config | None = None) -> dict:
     """Expose only the agreed public fields; never serialize Config itself."""
+    api_keys = (config.api.api_key, running.api.api_key if running else "")
     if running is not None:
         # Show the settings in use, while allowing suggestions to be edited locally.
         selected = running.backend
@@ -25,32 +26,39 @@ def public_settings(config: Config, selected: str | None = None, *, running: Con
             cli = replace(getattr(config, selected), model=getattr(running, selected).model)
             config = replace(config, **{selected: cli})
         elif selected == "api":
-            config = replace(config, api=running.api)
+            config = replace(config, api=replace(running.api, model_suggestions=config.api.model_suggestions))
+    api_model = config.api.model if is_public_api_model(config.api.model, *api_keys) else ""
     summary = backend_summary(config)
     for backend in summary["backends"]:
-        if backend["name"] in ("claude", "codex"):
+        if backend["name"] == "api":
+            backend["can_set_model"] = config.api.connection_configured
+            backend["model"] = api_model or None
+            backend["model_suggestions"] = [
+                model for model in config.api.model_suggestions if is_public_api_model(model, *api_keys)
+            ]
+        else:
             cli = getattr(config, backend["name"])
-            backend["model"] = (_public_api_text(cli.model, config.api.api_key) or None) if cli.model else None
+            backend["model"] = _public_api_text(cli.model or "", *api_keys) or None
             backend["model_suggestions"] = [
                 safe for model in cli.model_suggestions
-                if (safe := _public_api_text(model, config.api.api_key))
+                if (safe := _public_api_text(model, *api_keys))
             ]
     return {
         "backend": config.backend if selected is None else selected,
         "backends": summary["backends"],
         "timeout_seconds": config.timeout_seconds,
         "pdf_equations": config.pdf_equations,
-        "api": {"base_url": _public_api_text(config.api.base_url, config.api.api_key),
-                "model": _public_api_text(config.api.model, config.api.api_key),
+        "api": {"base_url": _public_api_text(config.api.base_url, *api_keys),
+                "model": api_model,
                 "key_configured": bool(config.api.api_key)},
     }
 
 
-def _public_api_text(value: str, secret: str) -> str:
+def _public_api_text(value: str, *api_keys: str) -> str:
     # Model names can themselves be configured as local file paths, and some
     # providers put credentials in URL path segments. Neither belongs in HTTP.
     decoded = unquote(value)
-    if ((secret and (secret in value or secret in decoded))
+    if (any(key and (key in value or key in decoded) for key in api_keys)
             or re.match(r"^(?:/|~[/\\]|[A-Za-z]:[/\\]|\\\\)", decoded)):
         return ""
     try:
@@ -138,8 +146,6 @@ def prepare_settings_change(home: Path, changes: dict, current_backend: str | No
         raise ConfigError("请选择 Claude、Codex 或 API 后端。")
     if current_backend is not None and current_backend not in ("claude", "codex", "api"):
         raise ConfigError("请选择 Claude、Codex 或 API 后端。")
-    if "model" in changes:
-        validate_cli_model(changes["model"])
     if "timeout_seconds" in changes:
         validate_timeout(changes["timeout_seconds"])
     if "pdf_equations" in changes:
@@ -154,12 +160,12 @@ def prepare_settings_change(home: Path, changes: dict, current_backend: str | No
             raise ConfigError("本机配置文件内容不合法，请修正后重试。") from None
         equations_only = changes.keys() == {"pdf_equations"}
         name = existing.backend if equations_only else changes.get("backend", current_backend or existing.backend)
-        if name == "api" and "model" in changes:
-            raise ConfigError("API 模型请在本机 config.json 中修改，页面仅支持选择 Claude 或 Codex 的模型。")
         updated = dict(raw)
         if "backend" in changes or name != existing.backend:
             updated["backend"] = name
         if "model" in changes:
+            if name == "api" and not is_public_api_model(changes["model"], existing.api.api_key):
+                raise ConfigError("请填写有效的 API 模型 ID（最长 128 字符），例如 provider/model。")
             updated[name] = {**raw.get(name, {}), "model": changes["model"]}
         if "timeout_seconds" in changes:
             updated["timeout_seconds"] = changes["timeout_seconds"]

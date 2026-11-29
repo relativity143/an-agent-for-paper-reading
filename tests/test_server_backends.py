@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import ssl
 import sys
 import tempfile
 import time
@@ -12,7 +13,7 @@ import unittest
 from unittest import mock
 from urllib import error, request
 
-from server import backends
+from server import __version__, backends
 from server.config import APIConfig, CLIConfig, Config, ConfigError, load_config
 
 
@@ -35,6 +36,7 @@ class ConfigTests(unittest.TestCase):
         config = load_config(self.home)
         self.assertEqual(config.backend, "claude")
         self.assertEqual(config.claude.executable, "claude")
+        self.assertEqual(config.api.max_completion_tokens_by_model, {})
         self.assertEqual(list(self.home.iterdir()), [])
 
     def test_local_config_and_safe_summary(self):
@@ -69,6 +71,19 @@ class ConfigTests(unittest.TestCase):
                     load_config(self.home)
                 self.assertNotIn(SECRET, str(caught.exception))
 
+    def test_api_completion_token_limits_are_validated_per_model(self):
+        for limits in ({}, {"provider/a": 1, "provider/b": 32_768, "provider/c": 1_000_000}):
+            with self.subTest(limits=limits):
+                self.write({"api": {"max_completion_tokens_by_model": limits}})
+                self.assertEqual(load_config(self.home).api.max_completion_tokens_by_model, limits)
+        bad_values = (0, -1, 1_000_001, True, False, 1.5, SECRET, [1], None)
+        for limits in (None, [], 32_768, {"": 10}, *({SECRET: value} for value in bad_values)):
+            with self.subTest(limits=limits):
+                self.write({"api": {"max_completion_tokens_by_model": limits}})
+                with self.assertRaisesRegex(ConfigError, "max_completion_tokens_by_model") as caught:
+                    load_config(self.home)
+                self.assertNotIn(SECRET, str(caught.exception))
+
     def test_invalid_json_is_sanitized(self):
         (self.home / "config.json").write_text('{"api_key": "' + SECRET, encoding="utf-8")
         with self.assertRaises(ConfigError) as caught:
@@ -100,10 +115,67 @@ class APIBackendTests(unittest.TestCase):
         body = json.loads(req.data)
         self.assertEqual(req.full_url, "https://example.org/v1/chat/completions")
         self.assertEqual(req.get_header("Authorization"), "Bearer " + SECRET)
+        self.assertEqual(req.get_header("User-agent"), f"PaperRead/{__version__} (Python-urllib/{request.__version__})")
         self.assertEqual(body["response_format"]["json_schema"]["schema"], SCHEMA)
-        self.assertEqual(body["reasoning_effort"], "high")
+        self.assertEqual(body["reasoning_effort"], "medium")
+        self.assertNotIn("max_completion_tokens", body)
         self.assertFalse(body["stream"])
         self.assertNotIn("tools", body)
+
+    def test_completion_token_limit_follows_selected_model_in_streaming_and_plain_requests(self):
+        configured = replace(self.config.api, max_completion_tokens_by_model={"provider/model": 32_768})
+        for model in ("provider/model", "provider/model-small"):
+            self.backend.settings = replace(configured, model=model)
+            for progress in (None, lambda phase: None):
+                with self.subTest(model=model, stream=bool(progress)), backends.progress_context(progress):
+                    self.backend.opener.open.return_value = self.response()
+                    self.backend.generate("Synthetic prompt", SCHEMA)
+                    body = json.loads(self.backend.opener.open.call_args.args[0].data)
+                    self.assertEqual(body["model"], model)
+                    self.assertEqual(body["stream"], bool(progress))
+                    if model == "provider/model":
+                        self.assertEqual(body["max_completion_tokens"], 32_768)
+                    else:
+                        self.assertNotIn("max_completion_tokens", body)
+                    self.assertEqual(body["reasoning_effort"], "medium")
+                    self.assertNotIn("max_tokens", body)
+
+    def test_macos_without_openssl_trust_paths_uses_system_bundle(self):
+        paths = mock.Mock(cafile=None, capath=None)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(ssl, "get_default_verify_paths", return_value=paths),
+              mock.patch.object(Path, "is_file", autospec=True, return_value=True) as is_file,
+              mock.patch.object(ssl, "create_default_context", return_value=context) as create_context):
+            backend = backends.create_backend(self.config)
+        is_file.assert_called_once_with(Path("/etc/ssl/cert.pem"))
+        create_context.assert_called_once_with(cafile="/etc/ssl/cert.pem")
+        handlers = [handler for handler in backend.opener.handlers if isinstance(handler, request.HTTPSHandler)]
+        self.assertEqual([handler._context for handler in handlers], [context])
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_system_bundle_preserves_existing_trust_configuration(self):
+        cases = [
+            ("darwin", {"SSL_CERT_FILE": "/custom.pem"}, None, None, True),
+            ("darwin", {"SSL_CERT_DIR": "/custom"}, None, None, True),
+            ("darwin", {"SSL_CERT_FILE": ""}, None, None, True),
+            ("darwin", {}, "/default.pem", None, True),
+            ("darwin", {}, None, "/default", True),
+            ("darwin", {}, None, None, False),
+            ("linux", {}, None, None, True),
+        ]
+        for platform, env, cafile, capath, bundle_exists in cases:
+            paths = mock.Mock(cafile=cafile, capath=capath)
+            with (self.subTest(platform=platform, env=env, cafile=cafile, capath=capath, bundle=bundle_exists),
+                  mock.patch.object(sys, "platform", platform),
+                  mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(ssl, "get_default_verify_paths", return_value=paths),
+                  mock.patch.object(Path, "is_file", return_value=bundle_exists),
+                  mock.patch.object(backends, "_CancellableHTTPSHandler") as https_handler):
+                backends._api_https_handler()
+                https_handler.assert_called_once_with()
 
     def test_json_object_compatibility_is_explicit(self):
         self.backend.settings = replace(self.config.api, response_format="json_object")
@@ -111,7 +183,7 @@ class APIBackendTests(unittest.TestCase):
         self.backend.generate("prompt", SCHEMA)
         body = json.loads(self.backend.opener.open.call_args.args[0].data)
         self.assertEqual(body["response_format"], {"type": "json_object"})
-        self.assertEqual(body["reasoning_effort"], "high")
+        self.assertEqual(body["reasoning_effort"], "medium")
         self.assertIn(json.dumps(SCHEMA), body["messages"][0]["content"])
 
     def test_transient_retry_is_bounded_and_errors_are_sanitized(self):

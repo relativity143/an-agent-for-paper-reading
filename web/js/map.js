@@ -127,6 +127,38 @@ function visible(graph, showMentioned) {
     here: graph.here, hidden: graph.nodes.size - nodes.size };
 }
 
+// 整理好的布局：按第一次讲到的顺序排成一条“之”字形的路，一行从左往右，下一行从右往左，
+// 粗线因此不会自己交叉。记录里有、但还没在讲解里展开的概念（例如开场自评过的基础）接在后面另起一行。
+// 每行最多几个由概念数决定；行与行之间留出放标签的地方，避开左上角的标题和右上角的图例。
+function structuredLayout(graph) {
+  const onRoute = graph.route.filter((id) => graph.nodes.has(id));
+  const rest = [...graph.nodes.keys()].filter((id) => !onRoute.includes(id) && graph.nodes.get(id).status !== 'untouched');
+  const rows = [];
+  const fill = (ids, perRow) => { for (let i = 0; i < ids.length; i += perRow) rows.push(ids.slice(i, i + perRow)); };
+  const total = onRoute.length + rest.length;
+  const maxRows = 4;
+  const perRow = Math.max(4, Math.ceil(total / maxRows));
+  fill(onRoute, perRow);
+  const routeRows = rows.length;
+  if (rest.length) fill(rest, perRow);
+  const top = 300, bottom = 820, left = 110, right = 1060;
+  const gap = rows.length > 1 ? Math.min(170, (bottom - top) / (rows.length - 1)) : 0;
+  const spots = new Map();
+  rows.forEach((row, r) => {
+    const span = perRow > 1 ? (right - left) / (perRow - 1) : 0;
+    // 路线上的行轮流反向，让路接得上；最后另起的那几行只是摆放，不用反向。
+    const reverse = r < routeRows && r % 2 === 1;
+    row.forEach((id, i) => {
+      const random = seeded(graph.nodes.get(id).name);
+      const slot = reverse ? perRow - 1 - i : i;
+      const x = left + slot * span + (random() - 0.5) * 40;
+      const y = top + r * gap + (random() - 0.5) * 36;
+      spots.set(id, { x: Math.round(x), y: Math.round(y) });
+    });
+  });
+  return spots;
+}
+
 // 名字决定的伪随机数：同一个概念每次算出来的初始位置一样。
 function seeded(name) {
   let h = 2166136261;
@@ -190,6 +222,8 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
   const retryButton = document.getElementById('map-save-retry');
   const reloadButton = document.getElementById('map-reload');
   const showMentionedButton = document.getElementById('map-mentioned');
+  const relayoutButton = document.getElementById('map-relayout');
+  let undoPositions = null; // 刚点过“重新排列”时，原来的位置留着，可以撤销
   // 提到过、没展开的词默认收起；读者的选择记在浏览器里。
   let showMentioned = false;
   try { showMentioned = localStorage.getItem('paperread-map-mentioned') === '1'; } catch { /* 读不到就收起 */ }
@@ -243,6 +277,7 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
       // 验证成功后才换图；读取失败保留当前可见的草稿和原存储。
       layout = candidate; remote = useRemote;
       positions = new Map(layout.nodes.map((node) => [key(node.name), { x: node.x, y: node.y }]));
+      undoPositions = null;
       names = new Map(layout.nodes.map((node) => [key(node.name), node.name]));
       loaded = target;
       dirty = false; saveFailed = false; conflict = false; loadError = false;
@@ -349,15 +384,33 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
     showMentionedButton.textContent = showMentioned ? '收起提到过的词' : `显示提到过的词（${graph.hidden}）`;
     showMentionedButton.setAttribute('aria-pressed', String(showMentioned));
     for (const [id, node] of graph.nodes) names.set(id, node.name);
-    const added = placeNew(graph, positions);
+    // 一张还没有任何位置的新图：记录里的概念直接按整理好的布局摆。
+    let fresh = false;
+    const recorded = [...graph.nodes].filter(([, node]) => node.status !== 'untouched').map(([id]) => id);
+    if (recorded.length && recorded.every((id) => !positions.has(id))) {
+      for (const [id, spot] of structuredLayout(graph)) positions.set(id, spot);
+      fresh = true;
+    }
+    const added = placeNew(graph, positions) || fresh;
+    relayoutButton.hidden = recorded.length < 2;
+    relayoutButton.textContent = undoPositions ? '撤销重新排列' : '重新排列';
 
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', `0 0 ${WIDTH} ${HEIGHT}`);
     svg.setAttribute('class', 'map-lines');
     svg.setAttribute('aria-hidden', 'true');
+    const drawn = []; // 每个三角：{id, node, item, label, size}
+    // 细线平时不画：只画鼠标指着或点开的那个概念和谁在同一轮讲解里出现过。
+    let focus = null;
+    let pinned = null; // 点开了说明框的那个概念
+    const setFocus = (id) => { if (focus !== id) { focus = id; drawLines(); } };
     function drawLines() {
       const seg = (a, b) => `M ${positions.get(a).x},${positions.get(a).y} L ${positions.get(b).x},${positions.get(b).y}`;
-      const thin = graph.edges.map(([a, b]) => seg(a, b)).join(' ');
+      const thin = focus ? graph.edges.filter(([a, b]) => a === focus || b === focus).map(([a, b]) => seg(a, b)).join(' ') : '';
+      for (const entry of drawn) {
+        entry.item.classList.toggle('map-dim', Boolean(focus) && entry.id !== focus
+          && !graph.edges.some(([a, b]) => (a === focus && b === entry.id) || (b === focus && a === entry.id)));
+      }
       const path = graph.route.length > 1
         ? `M ${graph.route.map((id) => `${positions.get(id).x},${positions.get(id).y}`).join(' L ')}`
         : '';
@@ -371,7 +424,6 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
     const layer = el('div', 'map-layer');
     const regions = el('div', 'map-regions');
     const here = graph.here;
-    const drawn = []; // 每个三角：{id, node, item, label, size}
 
     // 分区标题：同一步里讲的概念（两个以上）上方写这一步的名字。跟着三角的位置算，不保存。
     function drawRegions() {
@@ -419,9 +471,16 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
 
     // 给每个标签挑位置：在三角四周的八个位置里选压着别人最少的一个。实在放不下的小标签先收起，鼠标移上去再显示。
     function arrangeLabels() {
+      // 左上角的标题和右上角的图例：按实际大小量（offset 值不受缩放影响），量不到时用估计值。
+      const measured = (selector, fallback) => {
+        const node = stage.querySelector(selector);
+        return node && node.offsetWidth
+          ? { x: node.offsetLeft - 8, y: node.offsetTop - 8, w: node.offsetWidth + 16, h: node.offsetHeight + 16 }
+          : fallback;
+      };
       const boxes = [
-        { x: 0, y: 0, w: 470, h: 122 },                 // 左上角的标题
-        { x: WIDTH - 290, y: 0, w: 290, h: 270 },       // 右上角的图例
+        measured('.map-title', { x: 0, y: 0, w: 470, h: 122 }),
+        measured('.map-legend', { x: WIDTH - 290, y: 0, w: 290, h: 360 }),
       ];
       for (const entry of drawn) {
         const spot = positions.get(entry.id);
@@ -475,7 +534,11 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
       item.innerHTML = triangle(node.status, size);
       item.append(rich('span', 'map-label', node.name));
       if (id === here) item.append(el('span', 'map-here', '你在这里'));
-      const select = () => showInfo(node, item);
+      const select = () => { pinned = id; setFocus(id); showInfo(node, item, () => { pinned = null; setFocus(null); }); };
+      item.addEventListener('pointerenter', () => setFocus(id));
+      item.addEventListener('pointerleave', () => setFocus(pinned));
+      item.addEventListener('focus', () => setFocus(id));
+      item.addEventListener('blur', () => setFocus(pinned));
       draggable(item, () => positions.get(id), (x, y) => {
         positions.set(id, { x, y });
         item.style.left = `${x}px`;
@@ -484,6 +547,8 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
         drawLines();
       }, (wasDrag) => {
         if (!wasDrag) { select(); return; }
+        // 拖过之后不能再撤销重排：撤销会把这次拖动也丢掉。
+        if (undoPositions) { undoPositions = null; relayoutButton.textContent = '重新排列'; }
         // 松手后别的标签让一让，分区标题跟着挪。
         arrangeLabels();
         drawRegions();
@@ -524,7 +589,7 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
       box.append(row);
     }
     const thin = el('div', 'map-legend-row');
-    thin.append(el('span', 'map-legend-thin'), el('span', '', '细线：在同一轮讲解里一起出现'));
+    thin.append(el('span', 'map-legend-thin'), el('span', '', '细线：鼠标移到一个概念上，连出和它在同一轮讲解里出现过的'));
     const thick = el('div', 'map-legend-row');
     thick.append(el('span', 'map-legend-thick'), el('span', '', '粗线：这篇论文走过的路'));
     const region = el('div', 'map-legend-row map-legend-region-row');
@@ -534,7 +599,7 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
   }
 
   // 点一个三角：看它的状态、备注，跳到讲它的地方。
-  function showInfo(node, anchor) {
+  function showInfo(node, anchor, closed = () => {}) {
     stage.querySelectorAll('.map-info').forEach((n) => n.remove());
     const box = el('div', `map-info${anchor.classList.contains('map-flip') ? ' map-info-flip' : ''}`);
     box.append(rich('strong', '', node.name), el('span', 'map-info-status', STATUS_LABEL[node.status]));
@@ -553,7 +618,7 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
     const close = el('button', 'icon-btn', '×');
     close.type = 'button';
     close.setAttribute('aria-label', '关上');
-    close.addEventListener('click', () => box.remove());
+    close.addEventListener('click', () => { box.remove(); closed(); });
     actions.append(edit, close);
     box.append(actions);
     anchor.append(box);
@@ -627,12 +692,28 @@ export function createMap({ api, paper, title, record, explanations, steps, jump
     if (event.target.closest('[data-close]')) dialog.close();
   });
   dialog.addEventListener('close', () => {
+    undoPositions = null;
     // 关上时把还没存的改动存掉。
     clearTimeout(saveTimer); saveTimer = 0;
     if (dirty && !saveFailed) persist();
   });
   window.addEventListener('beforeunload', (event) => {
     if (dirty || saving) { event.preventDefault(); event.returnValue = ''; }
+  });
+  relayoutButton.addEventListener('click', () => {
+    if (!editable() || !record()) return;
+    if (undoPositions) {
+      positions = undoPositions;
+      undoPositions = null;
+    } else {
+      undoPositions = new Map(positions);
+      const graph = buildGraph(record(), explanations());
+      // 提到过的词不参加排列：删掉它们的位置，显示时再挨着相关的概念重新找地方。
+      for (const [id, node] of graph.nodes) if (node.status === 'untouched') positions.delete(id);
+      for (const [id, spot] of structuredLayout(graph)) positions.set(id, spot);
+    }
+    draw();
+    saveSoon();
   });
   showMentionedButton.addEventListener('click', () => {
     showMentioned = !showMentioned;

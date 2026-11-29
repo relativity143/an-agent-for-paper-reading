@@ -49,6 +49,48 @@ class PdfFlowTests(unittest.TestCase):
         self.app.acknowledge(PAPER, result["id"])
         self.backend.prompts.clear()
 
+    def test_pdf_point_sends_canonical_page_choices_to_the_generator(self):
+        self.raw = "\f".join(f"{SOURCE} Page {p}." for p in range(1, 9))
+        with patch.object(self.backend, "generate", wraps=self.backend.generate) as generate:
+            self.shown_overview()
+            self.assertEqual(generate.call_args.args[1], service.explanation_schema("overview"))
+            response = pdf_response(fixtures.point())
+            response["where"]["page"] = 8
+            response["concepts"][0]["in_this_paper_where"] = ["PDF 第 1 页", "PDF 第 8 页"]
+            self.backend.responses = [response]
+            request = fixtures.reading_request({"mode": "ask", "question": "Which equation?", "page": 8},
+                                               app=self.app)
+            kind, result = self.finish(self.app.explain(PAPER, request))
+            self.assertEqual(kind, "result", result)
+            self.assertEqual(generate.call_count, 2)
+            prompt, schema = generate.call_args.args
+        field = schema["properties"]["concepts"]["items"]["properties"]["in_this_paper_where"]
+        self.assertEqual(field["items"]["enum"], [f"PDF 第 {p} 页" for p in range(1, 9)])
+        self.assertIn("in_this_paper_where", prompt)
+        self.assertIn("式号", prompt)
+        self.assertIn("段落", prompt)
+        html_field = service.explanation_schema("point")["properties"]["concepts"]["items"]["properties"]
+        self.assertNotIn("enum", html_field["in_this_paper_where"]["items"])
+
+    def test_long_pdf_reference_schema_does_not_list_every_page(self):
+        schema = service.explanation_schema("point", pdf_pages=800)
+        refs = schema["properties"]["concepts"]["items"]["properties"]["in_this_paper_where"]
+        self.assertNotIn("enum", refs["items"])
+        self.assertIn("800", refs["items"]["description"])
+        self.assertLess(len(json.dumps(refs, ensure_ascii=False)), 500)
+
+    def test_equation_without_a_page_is_never_assigned_the_question_page(self):
+        self.shown_overview()
+        response = pdf_response(fixtures.point())
+        response["concepts"][0]["in_this_paper_where"] = ["Eq. (8)"]
+        self.backend.responses = [response, response]
+        request = fixtures.reading_request({"mode": "ask", "question": "Which equation?", "page": 1},
+                                           app=self.app)
+        kind, message = self.finish(self.app.explain(PAPER, request))
+        self.assertEqual(kind, "error")
+        self.assertIn("未保存", message)
+        self.assertEqual([item["type"] for item in self.app.history(PAPER)], ["overview"])
+
     def test_padding_over_raw_byte_limit_reaches_all_three_model_flows_compacted(self):
         self.raw = ("  Synthetic" + " " * (service.MAX_PAPER_CHARS * 4) +
                     "model \t source text.  \n \t\n\n\n  E  =  mc² \n\f"

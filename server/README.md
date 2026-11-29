@@ -47,20 +47,25 @@ API 模式：
     "base_url": "https://your-provider.example/v1",
     "model": "your-model-id",
     "api_key": "your-local-key",
-    "response_format": "json_schema"
+    "response_format": "json_schema",
+    "max_completion_tokens_by_model": {}
   }
 }
 ```
 
 `base_url` 使用提供方的根地址，后端追加 `/chat/completions`。不支持严格结构输出的兼容提供方可改为 `json_object`，输出仍要通过本机校验。只允许 HTTPS；本机模型地址可用 loopback HTTP。选择后端可通过设置接口立即生效，无须重启；手改 API 或 CLI 配置后，需要重新选择后端（可选择同名后端）或重启以载入新配置。支持 CLI 的 `executable`、`model` 覆盖，完整字段见样例。
 
+推理模型的输出预算包含推理和可见正文。若 API 报告达到输出长度上限，可以在本机配置的 `api.max_completion_tokens_by_model` 中只为受影响的模型增加预算。例如，`{"your-model-id": 32768}` 会在选中该完整模型 ID 时发送 `max_completion_tokens: 32768`。请填写网关接受的数值，配置支持 1 至 1,000,000 的整数。省略此配置、保留空对象或切换到表中未列出的模型时，由网关决定上限。
+
 Claude/Codex 的 `model:null` 跟随命令行程序默认值；可选的 `model_suggestions` 是模型名字符串数组，允许空列表。请求和手写配置中的模型名均须以英文字母或数字开头，只能包含字母、数字和 `. _ : - [ ]`，最长 100 字符。模型建议不保证账号权限，保存时不消耗额度验证。
+
+在阅读器右上角打开「后端」，选「模型 API」，从列表选模型或输入自定义模型 ID，再点「保存」。新选择保存在本机，下次打开仍可使用。候选来自 `config.json` 的 `api.model_suggestions`，模型网关的地址和密钥也在该文件中配置。切换模型不会发起生成请求。
 
 默认单次模型调用时限为 600 秒，可设为 30–600 秒整数；已有配置里的显式时限不会自动覆盖。API 网络重试共用本次时限；结构/定位修正的第二次模型调用另算完整时限，一轮最多接近两倍设置值。600 秒是本轮约定的可配置上限，不保证所有模型和网络环境都能在限时内完成；真实试跑与限制见 [计时记录](../docs/m1-round2-live-trial.md)。
 
 CLI 每轮使用临时工作目录，关闭工具、MCP、自定义指令及相关能力，并限定时间与输出长度；需要支持这些开关的较新版本。CLI 模式当前支持 macOS/Linux，Windows 可用 API 模式。Claude 的安全模式保留本机认证助手和模型设置。使用 Anthropic 兼容网关时，在阅读器选择「Claude Code」即可沿用 CLI 的配置。通过环境变量设置网关时，从已配置该环境的终端启动阅读器，使子进程能取得地址、API key 或 Bearer token。Codex 使用忽略用户自定义配置的模式，需要自定义模型服务时可用 API 分支。任务不会把提示或密钥放到命令行参数中；结构 schema 会作为参数或临时文件传入。
 
-**所有模型调用的 effort 固定为 `high`。** Claude Code 显式传入 `--effort high`，Codex 显式覆盖 `model_reasoning_effort="high"`，Chat Completions API 请求固定携带 `reasoning_effort:"high"`（字段见 [OpenAI 推理参数说明](https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort)）。默认模型、自定义模型、切换后端和修正重试均沿用此规则，不增加 effort 选择项。API 提供方或模型须支持此参数，不支持时报告错误，不静默降级。此设置作用于阅读 Agent 的请求；更新代码后重启阅读服务生效。
+直连模型 API 的所有 Chat Completions 请求固定使用 `reasoning_effort: "medium"`，包括文本讲解、PDF 公式转写和修正重试。通过 CLI 调用时，Claude Code 使用 `--effort high`，Codex 使用 `model_reasoning_effort="high"`。切换模型 ID 后，仍使用所选后端对应的推理强度。
 
 ## 前端对接
 
@@ -90,8 +95,8 @@ M5 在 `explain` 增加 `recap/deep/position/next_reading`，健康检查用 `fe
 
 ## 设置、列表、提问与上传
 
-- `GET /api/settings` 返回后端状态、`timeout_seconds`、`pdf_equations`、Claude/Codex 的 `model/model_suggestions` 及 API 的 `base_url/model/key_configured`，不返回密钥、配置路径或 CLI 路径；`authenticated` 始终是 `null`。仅做本机安装/配置检查，不请求模型检查登录。所选模型和时限反映当前实际生效值。
-- `PUT /api/settings` 接受 `backend/model/timeout_seconds/pdf_equations` 的非空组合，例如 `{"backend":"codex","model":null,"timeout_seconds":450}`。不带 backend 时针对当前后端；API 不接受 model 字段。多余字段、非法模型名/时限或不可用后端返回 400；生成中返回 409，需完成或停止后再改。成功后 health 和下一轮讲解同步生效；原子保存保留其他配置及扩展字段，非法原文件不改写。
+- `GET /api/settings` 返回后端状态、`timeout_seconds`、`pdf_equations`、三个后端的 `model/model_suggestions` 及 API 的 `base_url/model/key_configured`，不返回密钥、配置路径或 CLI 路径；`authenticated` 始终是 `null`。仅做本机安装/配置检查，不请求模型检查登录。所选模型和时限反映当前实际生效值。
+- `PUT /api/settings` 接受 `backend/model/timeout_seconds/pdf_equations` 的非空组合，例如 `{"backend":"codex","model":null,"timeout_seconds":450}`。省略 `backend` 时修改当前后端。选择 API 模型可提交 `{"backend":"api","model":"provider/model"}`。多余字段、非法模型名/时限或不可用后端返回 400；生成中返回 409，需完成或停止后再改。成功后 health 和下一轮讲解同步生效；原子保存保留其他配置及扩展字段，非法原文件不改写。
 - `GET /api/papers` 返回 `{papers:[...]}`，每项含 `paper/title/authors/source/explanations/last_read`。`explanations` 是可恢复的讲解对象数，可能包含尚未显示的结果。`last_read` 只在显示回执时更新，生成不算阅读；重复回执只更新时间，不重复日志或概念状态。最近显示的在前，未读的在后；损坏缓存跳过。
 - 讲解新增服务填写的 `asked`：含 `quote/question/where/page`，缺项为 `null`。非提问触发和导读为 `null`；导读前排队的问题记在之后回答它的讲解上。旧对象读回时补 `null`，不迁移原文件。该字段不进入模型输出 schema，也不把历史中的字段包装重新发给模型。
 - `GET /api/papers/<paper>` 元数据带 `pending`：无待答问题时为 null，否则是同样四项的提问对象；取消生成不丢掉已排队的问题。回答保存后清空并转到讲解的 asked。历史接口仍返回数组，刷新时同时读取元数据恢复待答卡片。

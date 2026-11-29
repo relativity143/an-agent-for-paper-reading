@@ -12,17 +12,19 @@ const BACKEND_NOTE = {
 const MIN_TIMEOUT = 30;
 const MAX_TIMEOUT = 600;
 // 模型名的写法，和后端的校验一致（docs/agent-architecture.md 4.6 节）。
+const API_MODEL_ID = /^(?:[A-Za-z0-9][A-Za-z0-9._-]*\/)?[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:\-[\]]{0,99}$/;
 
-// 只有 Claude Code 和 Codex 能在页面上选模型；旧版服务不带 model 字段时也不显示。
-function hasModelChoice(backend) {
+// CLI 模型可以留空，跟随命令行程序的默认选择。
+function hasCliModelChoice(backend) {
   return backend.name !== 'api' && 'model' in backend;
 }
 
 // 当前后端选了哪个模型；跟随默认或读不到时是空字符串。
 export function chosenModel(settings) {
   const backend = (settings.backends || []).find((b) => b.name === settings.backend);
-  return backend && hasModelChoice(backend) && typeof backend.model === 'string' ? backend.model : '';
+  const model = backend && 'model' in backend ? backend.model : settings.backend === 'api' && settings.api?.model;
+  return typeof model === 'string' ? model : '';
 }
 
 // 上传在请求头这一层被拒绝时，后端给的是英文短句；这里按状态码换成中文。
@@ -164,8 +166,7 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
     view.focus();
   }
 
-  // 设置：选后端、给 Claude Code / Codex 选模型、调每次生成的时限，点“保存”一次写入。
-  // 模型 API 的地址、模型名和密钥只在本机的配置文件里，页面不填也不看密钥。
+  // 设置里的模型选择跟随后端能力。接口地址和密钥由本机配置文件提供。
   function renderSettings(settings, message) {
     shownSettings = settings;
     const generating = busy();
@@ -180,7 +181,7 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
     status.setAttribute('role', 'status');
 
     // 每个后端各记一份模型名，换选项时不丢已经填的内容。空着表示跟随它自己的默认模型。
-    const models = new Map(backends.filter(hasModelChoice).map((b) => [b.name, b.model || '']));
+    const models = new Map(backends.filter(hasCliModelChoice).map((b) => [b.name, b.model || '']));
     let chosen = settings.backend;
 
     const modelRow = el('label', 'settings-field');
@@ -198,7 +199,33 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
     modelRow.append(modelName, modelInput, suggestions, modelHint);
     modelInput.addEventListener('input', () => models.set(chosen, modelInput.value));
 
+    const apiBackend = backends.find((b) => b.name === 'api');
+    const hasApiModelField = apiBackend && 'model' in apiBackend;
+    const canChooseApiModel = hasApiModelField && (apiBackend.available || apiBackend.can_set_model);
+    const apiRow = el('label', 'settings-field');
+    const apiSelect = el('select');
+    apiRow.append(el('span', 'settings-label', 'API 模型'), apiSelect);
+    const apiCustomRow = el('label', 'settings-field');
+    const apiCustomInput = el('input');
+    apiCustomInput.type = 'text';
+    apiCustomInput.maxLength = 128;
+    apiCustomInput.autocomplete = 'off';
+    apiCustomInput.spellcheck = false;
+    apiCustomInput.placeholder = '例如 provider/model';
+    apiCustomRow.append(el('span', 'settings-label', '自定义模型 ID'), apiCustomInput);
+    const customOption = new Option('自定义模型…');
+    if (canChooseApiModel) {
+      const current = apiBackend.model;
+      if (!current) apiSelect.add(new Option(apiBackend.available ? '沿用已配置的模型' : '请选择模型', ''));
+      const candidates = new Set([current, ...(apiBackend.model_suggestions || [])].filter(Boolean));
+      for (const id of candidates) apiSelect.add(new Option(id, id));
+      apiSelect.add(customOption);
+      if (!current && !apiBackend.available && !candidates.size) customOption.selected = true;
+    }
+
     function showModelRow() {
+      apiRow.hidden = chosen !== 'api' || !canChooseApiModel;
+      apiCustomRow.hidden = apiRow.hidden || !customOption.selected;
       const backend = backends.find((b) => b.name === chosen);
       modelRow.hidden = !backend || !models.has(chosen);
       if (modelRow.hidden) return;
@@ -211,6 +238,11 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
         : '填模型名；不填就用它自己的默认模型。';
     }
 
+    apiSelect.addEventListener('change', () => {
+      showModelRow();
+      if (customOption.selected) apiCustomInput.focus();
+    });
+
     for (const backend of backends) {
       const option = el('label', 'backend-option');
       const radio = el('input');
@@ -218,10 +250,11 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
       radio.name = 'backend';
       radio.value = backend.name;
       radio.checked = backend.name === settings.backend;
-      radio.disabled = !backend.available;
+      const needsApiModel = backend.name === 'api' && !backend.available && backend.can_set_model === true;
+      radio.disabled = !backend.available && !needsApiModel;
       const text = el('span', 'backend-text');
       const head = el('span', 'backend-name', backendLabel(backend.name));
-      const state = backend.available ? '可用'
+      const state = backend.available ? '可用' : needsApiModel ? '请选择模型'
         : backend.name === 'api' ? '还没有配置' : '没有找到命令行程序';
       head.append(el('span', `pill ${backend.available ? '' : 'pill-unsure'}`, state));
       text.append(head, el('span', 'backend-note', BACKEND_NOTE[backend.name] || ''));
@@ -260,12 +293,13 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
     const save = el('button', 'btn btn-primary', '保存');
     save.type = 'submit';
     const fields = el('fieldset', 'settings-fields');
-    fields.append(group, modelRow, timeRow, equationRow, save);
+    fields.append(group, modelRow, apiRow, apiCustomRow, timeRow, equationRow, save);
     fields.disabled = generating;
 
     root.addEventListener('submit', async (event) => {
       event.preventDefault();
       const changes = { backend: chosen };
+      let needsApiModel = false;
       if (models.has(chosen)) {
         const model = models.get(chosen).trim();
         if (model && !MODEL_NAME.test(model)) {
@@ -274,6 +308,19 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
           return;
         }
         changes.model = model || null;
+      }
+      if (chosen === 'api' && canChooseApiModel) {
+        const model = customOption.selected ? apiCustomInput.value.trim() : apiSelect.value;
+        needsApiModel = !model && (customOption.selected || !apiBackend.available);
+        // 已配置的模型可能使用旧格式，或由服务端隐藏。原样保留时不重写它。
+        if (model && model !== apiBackend.model) {
+          if (model.length > 128 || !API_MODEL_ID.test(model)) {
+            status.textContent = '请填模型名或 provider/model，最多 128 个字符。每段以字母或数字开头，可含 . _ -，模型名还可含冒号。';
+            apiCustomInput.focus();
+            return;
+          }
+          changes.model = model;
+        }
       }
       if (hasTimeout) {
         const seconds = Number(timeInput.value);
@@ -289,6 +336,11 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
       const onlyEquations = hasEquations && equationBox.checked !== settings.pdf_equations
         && chosen === settings.backend && sameModel
         && (!hasTimeout || changes.timeout_seconds === settings.timeout_seconds);
+      if (needsApiModel && !onlyEquations) {
+        status.textContent = '请选择 API 模型，或填写自定义模型 ID。';
+        (customOption.selected ? apiCustomInput : apiSelect).focus();
+        return;
+      }
       if (hasEquations) changes.pdf_equations = equationBox.checked;
       fields.disabled = true;
       status.textContent = '正在保存…';
@@ -297,7 +349,7 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
         onBackend(updated.backend, chosenModel(updated));
         const what = onlyEquations
           ? (updated.pdf_equations ? '识别 PDF 公式已打开' : '识别 PDF 公式已关闭')
-          : [backendLabel(updated.backend), chosenModel(updated) || '默认模型'].join(' · ');
+          : [backendLabel(updated.backend), chosenModel(updated) || (updated.backend === 'api' ? '已配置的模型' : '默认模型')].join(' · ');
         settingsBody.replaceChildren(renderSettings(updated, `已保存：${what}。下一轮讲解生效。`));
       } catch (error) {
         // 没保存成：留着读者填的内容，只放开表单、写明原因。
@@ -318,7 +370,10 @@ export function createManager({ api, current, onBackend, busy = () => false }) {
     }
     const apiBox = el('section', 'api-box');
     apiBox.append(el('h3', '', '模型 API 的配置'), details);
-    apiBox.append(el('p', 'hint', '接口地址、模型和密钥在本机数据目录下的 config.json 里填写（默认是 ~/.paperread/config.json），写法见 server/README.md。页面不接触密钥，这里只显示有没有配置。填好以后，在上面选“模型 API”再点保存，或者重启服务。'));
+    const apiHint = hasApiModelField
+      ? '接口地址和密钥在本机的 config.json 里填写。可在 api.model_suggestions 中列出常用模型，或在上方选择“自定义模型…”填写 ID。'
+      : '接口地址、模型和密钥在本机的 config.json 里填写。';
+    apiBox.append(el('p', 'hint', apiHint + ' 默认位置为 ~/.paperread/config.json，写法见 server/README.md。'));
     root.append(apiBox);
     root.append(el('p', 'hint', '“可用”只表示本机装了、配置齐了。有没有登录，要到请求讲解时才知道；没登录时那一轮会报错。'));
     return root;

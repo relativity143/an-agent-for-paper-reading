@@ -22,6 +22,7 @@
       <button type="button" data-view="both" aria-pressed="true" title="原文和讲解并排">并排</button>
       <button type="button" data-view="agent" aria-pressed="false" title="只看讲解">讲解</button>
     </div>
+    <button type="button" id="glossary-btn" class="chip chip-btn" title="本篇的术语和符号：意思、首次出现、讲过的位置" hidden>术语表</button>
     <button type="button" id="equation-btn" class="chip chip-btn" hidden></button>
     <button type="button" id="map-btn" class="chip chip-btn" title="把讲过的概念画成一张图" hidden>地图</button>
     <button type="button" id="record-btn" class="chip chip-btn" hidden>记录</button>
@@ -123,12 +124,21 @@
     <h2 id="map-heading">概念地图</h2>
     <p id="map-status" class="status" role="status"></p>
     <button type="button" id="map-save-retry" class="btn btn-small" hidden>重试保存</button>
+    <button type="button" id="map-relayout" class="btn btn-small" title="按讲到的先后排成一条路，同一步的概念放在一起；可以撤销" hidden>重新排列</button>
     <button type="button" id="map-mentioned" class="btn btn-small" aria-pressed="false" hidden>显示提到过的词</button>
     <button type="button" id="map-reload" class="btn btn-small">重新读取地图</button>
     <button type="button" id="map-add-note" class="btn btn-small">加一张批注</button>
     <button type="button" class="icon-btn" data-close aria-label="关闭">×</button>
   </header>
   <div id="map-frame" class="map-frame"><div id="map-stage" class="map-stage"></div></div>
+</dialog>
+
+<dialog id="glossary-dialog" class="dialog dialog-wide" aria-labelledby="glossary-heading">
+  <header class="dialog-head">
+    <h2 id="glossary-heading">本篇术语表</h2>
+    <button type="button" class="icon-btn" data-close aria-label="关闭">×</button>
+  </header>
+  <div id="glossary-body" class="dialog-body"></div>
 </dialog>
 
 <dialog id="equation-dialog" class="dialog" aria-labelledby="equation-heading">

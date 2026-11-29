@@ -47,8 +47,9 @@ class RoundTwoSettingsTests(unittest.TestCase):
         self.assertEqual(public["backends"][0]["model_suggestions"], ["custom-v1[fast]"])
         self.assertIsNone(public["backends"][1]["model"])
         self.assertEqual(public["backends"][1]["model_suggestions"], [])
-        self.assertNotIn("model", public["backends"][2])
-        self.assertNotIn("model_suggestions", public["backends"][2])
+        self.assertIsNone(public["backends"][2]["model"])
+        self.assertEqual(public["backends"][2]["model_suggestions"], [])
+        self.assertFalse(public["backends"][2]["can_set_model"])
         self.assertEqual(public["timeout_seconds"], 45)
         encoded = json.dumps(public)
         for value in ("secret-private", "/private/", "executable", "api_key", "extension"):
@@ -61,6 +62,65 @@ class RoundTwoSettingsTests(unittest.TestCase):
         self.assertIsNone(public["backends"][0]["model"])
         self.assertEqual(public["backends"][0]["model_suggestions"], ["sonnet"])
         self.assertNotIn("secret-private", json.dumps(public))
+
+    def test_api_model_changes_and_public_suggestions_use_safe_ids(self):
+        valid = ("gpt-4.1-mini", "org-1/model.v2:free", "A" * 128)
+        invalid = (None, True, {}, [], 12, "", "two words", "A" * 129, "./relative", "../model",
+                   "/private/model", "~/model", r"C:\private\model", "C:/model", "file:model",
+                   "https://example.org", "org/../key", "org//model", "org/", "org%2Fprivate",
+                   "org/sk-private-token", "hf_example", "prefix-private-key", "text\n")
+        api = {"base_url": "https://provider.invalid/v1", "api_key": "private-key", "model": "old",
+               "model_suggestions": list(valid) + [value for value in invalid if isinstance(value, str)],
+               "response_format": "json_object", "custom_option": {"keep": True}}
+        raw = {"backend": "codex", "api": api, "other": {"keep": [1, 2]}}
+        before = self.write(raw)
+        for value in invalid:
+            with self.subTest(invalid=value), self.assertRaises(ConfigError):
+                self.change({"backend": "api", "model": value})
+            self.assertEqual(self.path.read_bytes(), before)
+        for model in valid:
+            with self.subTest(valid=model):
+                self.change({"model": model}, current="api")
+                saved = load_config(self.home)
+                self.assertEqual(json.loads(self.path.read_text()),
+                                 {**raw, "backend": "api", "api": {**api, "model": model}})
+                row = settings.public_settings(saved)["backends"][2]
+                self.assertEqual(row["model"], model)
+                self.assertEqual(row["model_suggestions"], list(valid))
+
+    def test_legacy_local_api_model_and_rotated_keys_stay_private(self):
+        api = {"base_url": "https://provider.invalid/v1", "api_key": "old-secret",
+               "model": "/private/legacy/model"}
+        self.write({"backend": "api", "api": api})
+        running = self.change({"timeout_seconds": 90}, current="api")
+        self.assertEqual(running.api.model, api["model"])
+        self.write({"api": {**api, "api_key": "new-secret", "model": "future-model",
+                            "model_suggestions": ["provider/current", "old-secret", "new-secret"]}})
+        public = settings.public_settings(load_config(self.home), running=running)
+        self.assertEqual(public["backend"], "api")
+        self.assertEqual(public["api"]["model"], "")
+        self.assertIsNone(public["backends"][2]["model"])
+        self.assertTrue(public["backends"][2]["can_set_model"])
+        self.assertEqual(public["backends"][2]["model_suggestions"], ["provider/current"])
+        for private in ("old-secret", "new-secret", "/private/", "future-model"):
+            self.assertNotIn(private, json.dumps(public))
+
+    def test_api_can_set_first_model_depends_on_endpoint_and_authentication(self):
+        for api, allowed in (({}, False), ({"api_key": "private-key"}, False),
+                             ({"base_url": "https://provider.invalid/v1"}, False),
+                             ({"base_url": "https://provider.invalid/v1", "api_key": "private-key"}, True),
+                             ({"base_url": "http://127.0.0.1:8000/v1"}, True)):
+            with self.subTest(api=api):
+                before = self.write({"api": api})
+                row = settings.public_settings(load_config(self.home))["backends"][2]
+                self.assertFalse(row["available"])
+                self.assertEqual(row["can_set_model"], allowed)
+                if allowed:
+                    self.assertEqual(self.change({"backend": "api", "model": "first"}).api.model, "first")
+                else:
+                    with self.assertRaises(ConfigError):
+                        self.change({"backend": "api", "model": "first"})
+                    self.assertEqual(self.path.read_bytes(), before)
 
     def test_model_only_change_targets_running_backend_and_preserves_extensions(self):
         raw = {"backend": "claude", "timeout_seconds": 45, "future": {"deep": [1, True, "中文"]},
@@ -156,7 +216,7 @@ class RoundTwoSettingsTests(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     load_config(self.home)
 
-    def test_empty_extra_and_api_model_requests_do_not_change_configuration(self):
+    def test_empty_extra_and_unconfigured_api_requests_do_not_change_configuration(self):
         for body in ({}, None, [], {"unknown": "x"}, {"backend": "codex", "api_key": "x"},
                      {"backend": "api", "model": "x"}, {"backend": "api", "model": None}):
             with self.subTest(body=body):

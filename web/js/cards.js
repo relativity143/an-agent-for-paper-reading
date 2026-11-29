@@ -152,6 +152,18 @@ function routeList(items, extraClass) {
   return rows ? `<ol class="route ${extraClass}">${rows}</ol>` : '';
 }
 
+// 术语表：回顾卡片里一张，顶栏“术语表”按钮打开的对话框里也是这张（glossary.js）。
+export function glossaryTable(entries) {
+  const rows = (entries || []).map((g) => `
+    <tr><th scope="row">${renderInline(g.term || '')}
+    <span class="pill pill-${g.status === 'untaught' ? 'other' : escapeHtml(g.status || 'other')}">${GLOSSARY_STATUS[g.status] || escapeHtml(String(g.status || ''))}</span></th>
+    <td>${renderInline(g.meaning || '')}</td>
+    <td>${whereText(g.first_seen)}</td><td>${g.explained_at ? whereText(g.explained_at) : '—'}</td></tr>`).join('');
+  return rows ? `<div class="table-wrap"><table class="glossary">
+    <thead><tr><th scope="col">术语或符号</th><th scope="col">本文中的意思</th><th scope="col">首次出现</th><th scope="col">讲过的位置</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>` : '';
+}
+
 function recapCard(x) {
   const point = (c) => `<li><strong>${renderInline(c.point || '')}</strong> ${whereChips(c.where)}`
     + `${(c.foundations || []).length ? `<br><span class="recap-found">补了：${c.foundations.map((f) => renderInline(f)).join('、')}</span>` : ''}`
@@ -162,14 +174,7 @@ function recapCard(x) {
   const off = (x.off_route || []).length
     ? `<div class="recap-step"><p class="step-line">主线之外</p><ul class="recap-points">${x.off_route.map(point).join('')}</ul></div>` : '';
   const remaining = routeList((x.remaining || []).map((r) => ({ n: r.step, name: r.name, range: r.range })), 'route-plain');
-  const rows = (x.glossary || []).map((g) => `
-    <tr><th scope="row">${renderInline(g.term || '')}
-    <span class="pill pill-${g.status === 'untaught' ? 'other' : escapeHtml(g.status || 'other')}">${GLOSSARY_STATUS[g.status] || escapeHtml(String(g.status || ''))}</span></th>
-    <td>${renderInline(g.meaning || '')}</td>
-    <td>${whereText(g.first_seen)}</td><td>${g.explained_at ? whereText(g.explained_at) : '—'}</td></tr>`).join('');
-  const glossary = rows ? `<div class="table-wrap"><table class="glossary">
-    <thead><tr><th scope="col">术语或符号</th><th scope="col">本文中的意思</th><th scope="col">首次出现</th><th scope="col">讲过的位置</th></tr></thead>
-    <tbody>${rows}</tbody></table></div>` : '';
+  const glossary = glossaryTable(x.glossary);
   return `
     <header class="card-head"><p class="card-kind">第一部分回顾</p><h3>前面讲过什么</h3></header>
     ${x.note ? section('', blocks(x.note), 'intro') : ''}

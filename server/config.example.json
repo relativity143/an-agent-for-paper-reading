@@ -8,7 +8,9 @@
   "api": {
     "base_url": "https://api.openai.com/v1",
     "model": "",
+    "model_suggestions": [],
     "api_key": "",
-    "response_format": "json_schema"
+    "response_format": "json_schema",
+    "max_completion_tokens_by_model": {}
   }
 }

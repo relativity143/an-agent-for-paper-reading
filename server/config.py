@@ -21,6 +21,17 @@ DEFAULT_MODEL_SUGGESTIONS = {
 }
 DEFAULT_TIMEOUT_SECONDS = 600
 _CLI_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}")
+_API_MODEL = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._:-]*")
+_CREDENTIAL_PREFIX = re.compile(r"(?:^|[/:])(?:sk-|hf_|gh[pousr]_|github_pat_|AIza|AKIA|ASIA)")
+
+
+def is_public_api_model(value: object, *api_keys: str) -> bool:
+    """IDs entered or shown in the browser; local adapters can use legacy names."""
+    return (isinstance(value, str) and 1 <= len(value) <= 128
+            and _API_MODEL.fullmatch(value) is not None
+            and re.match(r"^(?:[a-z]|file|https?):", value, re.IGNORECASE) is None
+            and _CREDENTIAL_PREFIX.search(value) is None
+            and not any(key and key in value for key in api_keys))
 
 
 def validate_cli_model(value: object) -> str | None:
@@ -57,6 +68,12 @@ class APIConfig:
     model: str = ""
     api_key: str = field(default="", repr=False)
     response_format: str = "json_schema"
+    model_suggestions: tuple[str, ...] = ()
+    max_completion_tokens_by_model: dict[str, int] = field(default_factory=dict, hash=False, repr=False)
+
+    @property
+    def connection_configured(self) -> bool:
+        return bool(self.base_url and (self.api_key or is_loopback_url(self.base_url)))
 
 
 @dataclass(frozen=True)
@@ -133,7 +150,16 @@ def _api(raw: object) -> APIConfig:
     response_format = data.get("response_format", "json_schema")
     if response_format not in ("json_schema", "json_object"):
         raise ConfigError("API 的 response_format 须为 json_schema 或 json_object。")
-    return APIConfig(**{**values, "base_url": base_url}, response_format=response_format)
+    suggestions = data.get("model_suggestions", [])
+    if not isinstance(suggestions, list) or any(not isinstance(item, str) for item in suggestions):
+        raise ConfigError("API 模型建议列表必须是字符串数组。")
+    limits = _object(data.get("max_completion_tokens_by_model", {}), "API max_completion_tokens_by_model")
+    for model, limit in limits.items():
+        _string(model, "API max_completion_tokens_by_model 的模型名")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1_000_000:
+            raise ConfigError("API max_completion_tokens_by_model 的每个上限须为 1 到 1000000 的整数。")
+    return APIConfig(**{**values, "base_url": base_url}, response_format=response_format,
+                     model_suggestions=tuple(suggestions), max_completion_tokens_by_model=dict(limits))
 
 
 def read_config(home: Path) -> dict:
