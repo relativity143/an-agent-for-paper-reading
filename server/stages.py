@@ -176,7 +176,7 @@ def _range(value, identifiers, pages, path):
                 _fail(path, "expected an explicit PDF page or page range")
             start, end = [int(re.search(r"\d+", part)[0]) for part in parts]
         if not 1 <= start <= end <= pages:
-            _fail(path, "PDF range exceeds page count or is reversed")
+            _fail(path, "PDF range exceeds page count or is reversed", page=start if start > end else end)
         return start, end
     if value in identifiers:
         return value, value
@@ -204,11 +204,13 @@ def _bounds(value, identifiers, pages, path="stage"):
                 _reference(child, here, identifiers, pdf=pages is not None)
             if pages is not None:
                 if key == "page" and type(child) is int and child > pages:
-                    _fail(here, "exceeds PDF page count")
+                    _fail(here, "exceeds PDF page count", page=child)
                 if key in {"first_seen", "explained_at"} and child is not None:
                     match = _PDF_LOCATION.match(child)
-                    if match and int(match[1] or match[2]) > pages:
-                        _fail(here, "exceeds PDF page count")
+                    if match:
+                        page = int(match[1] or match[2])
+                        if page > pages:
+                            _fail(here, "exceeds PDF page count", page=page)
             _bounds(child, identifiers, pages, here)
 
 

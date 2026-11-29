@@ -1,5 +1,6 @@
 """Offline PDF extraction contracts using synthetic text for both backends."""
 
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -11,18 +12,22 @@ from server import service
 
 
 class PDFExtractionTests(unittest.TestCase):
+    def poppler(self, layout, reading, extract=service._pdf_material):
+        def run(command, **kwargs):
+            pages = layout if "-layout" in command else reading
+            if isinstance(pages, Exception):
+                raise pages
+            Path(command[-1]).write_text("\f".join(pages) + "\f", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(service.shutil, "which", return_value="/fake/pdftotext"), \
+                patch.object(service.subprocess, "run", side_effect=run):
+            return extract(Path("/unused/synthetic-paper.pdf"))
+
     def extract(self, backend, pages):
         path = Path("/unused/synthetic-paper.pdf")
         if backend == "pdftotext":
-            raw = "\f".join(pages) + "\f"
-
-            def run(command, **kwargs):
-                Path(command[-1]).write_text(raw, encoding="utf-8")
-                return subprocess.CompletedProcess(command, 0)
-
-            with patch.object(service.shutil, "which", return_value="/fake/pdftotext"), \
-                    patch.object(service.subprocess, "run", side_effect=run):
-                return service.extract_pdf(path)
+            return self.poppler(pages, pages, service.extract_pdf)
 
         module = ModuleType("pypdf")
         module.PdfReader = Mock(return_value=SimpleNamespace(
@@ -30,6 +35,50 @@ class PDFExtractionTests(unittest.TestCase):
         with patch.object(service.shutil, "which", return_value=None), \
                 patch.dict(sys.modules, {"pypdf": module}):
             return service.extract_pdf(path)
+
+    def test_column_order_for_prompts_and_page_local_verbatim_checks(self):
+        left = "The observed cold atom cloud\ndecays at a constant rate."
+        right = "Measured samples\nSample B"
+        reading = left + "\n\n" + right
+        layout = "The observed cold atom cloud    Measured samples\ndecays at a constant rate.    Sample B"
+        second = "This result belongs only to the next page."
+        material = self.poppler([layout, second], [reading, second])
+        self.assertEqual(material.text, f"[PDF 第 1 页]\n{reading}\n\n[PDF 第 2 页]\n{second}")
+        self.assertEqual(material.page_views(2), (second,))
+        self.assertEqual(material.page_views(0), ())
+        self.assertEqual(material.page_views(True), ())
+        location = {"ids": [], "page": 1, "quote": left.replace("\n", " ")}
+        material.check_quotes({"where": location})
+        material.check_quotes({"where": {**location, "quote": "cold atom cloud Measured samples"}})
+        for invalid in (second, "a constant rate. Measured samples Sample B The observed"):
+            with self.subTest(quote=invalid), self.assertRaisesRegex(ValueError, r"highlights\[0\]\.quote（PDF 第 1 页）"):
+                material.check_quotes({"highlights": [{**location, "quote": invalid}]})
+
+    def test_fallback_retains_layout_page_numbers_and_text(self):
+        layout = ["First physical page with sufficient text.", "Second physical page with sufficient text."]
+        for reading in (["A single page in the other extraction."],
+                        [layout[0], ""], subprocess.TimeoutExpired("pdftotext", 30)):
+            with self.subTest(reading=reading):
+                material = self.poppler(layout, reading)
+                self.assertEqual(material.pages, layout)
+                self.assertEqual(material.page_count, 2)
+                self.assertEqual(material.page_views(2), (layout[1],))
+
+    def test_repair_selects_verbatim_segments_from_either_view(self):
+        reading = "Values for the first two samples.\n\nSample A\nSample B\n\n14 atoms\n35 atoms"
+        layout = "Values for the first two samples.\nSample A   14 atoms\nSample B   35 atoms"
+        material = self.poppler([layout], [reading])
+        response = {"type": "point", "point": "Compare the samples.", "intro": "Use the counts.",
+                    "where": {"quote": "Sample A 14 atoms more than expected", "page": 1, "ids": []}}
+        repair = material.prepare_quote_repair(response)
+        self.assertNotIn("Sample B 35 atoms", repair.prompt)
+        segments = json.loads(repair.prompt.split("\n", 1)[1])["pages"][0]["segments"]
+        for exact in ("Sample A 14 atoms", "Values for the first two samples."):
+            with self.subTest(exact=exact):
+                choice = next(row["id"] for row in segments if row["text"] == exact)
+                result = repair.apply(response, {"repairs": [{"path": "/where/quote", "segment_id": choice}]})
+                self.assertEqual(result["where"]["quote"], exact)
+                material.check_quotes(result)
 
     def test_backends_compact_layout_preserving_pages_lines_and_math(self):
         pages = [

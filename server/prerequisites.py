@@ -9,7 +9,7 @@ from copy import deepcopy
 from .paper_material import format_material
 
 from .schema import (
-    ValidationError, _array, _check_references, _check_shape, _location, _object,
+    _array, _check_references, _check_shape, _fail, _location, _object,
     _text,
 )
 
@@ -34,10 +34,10 @@ def validate(value, *, valid_ids, pages=None) -> dict:
     integer selects PDF locations and bounds every page to the actual file.
     """
     if pages is not None and (type(pages) is not int or pages < 1):
-        raise ValidationError("prerequisites.pdf_pages: expected a positive integer or null")
+        _fail("prerequisites.pdf_pages", "expected a positive integer or null")
     _check_shape(value, schema(), "prerequisites")
     if len(value["items"]) > 8:
-        raise ValidationError("prerequisites.items: allows at most 8 items")
+        _fail("prerequisites.items", "allows at most 8 items")
     # The shared checker handles shape/minimums; enforce its unsupported upper
     # bounds here rather than changing validation for ordinary explanations.
     result = deepcopy(value)
@@ -46,18 +46,18 @@ def validate(value, *, valid_ids, pages=None) -> dict:
         path = f"prerequisites.items[{index}]"
         name = item["name"].strip()
         if len(name) > 80:
-            raise ValidationError(path + ".name: allows at most 80 characters after trimming")
+            _fail(path + ".name", "allows at most 80 characters after trimming")
         key = name.casefold()
         if key in seen:
-            raise ValidationError(path + ".name: duplicate name (case-insensitive)")
+            _fail(path + ".name", "duplicate name (case-insensitive)")
         seen.add(key)
         item["name"] = name
         for field in ("description", "why"):
             if len(item[field]) > 500:
-                raise ValidationError(path + f".{field}: allows at most 500 characters")
+                _fail(path + "." + field, "allows at most 500 characters")
         if pages is not None and item["where"]["page"] is not None:
             if item["where"]["page"] > pages:
-                raise ValidationError(path + ".where.page: exceeds the PDF page count")
+                _fail(path + ".where.page", "exceeds the PDF page count")
     identifiers = set(valid_ids) if valid_ids is not None else set()
     _check_references(result, "prerequisites", identifiers, pdf=pages is not None)
     return result

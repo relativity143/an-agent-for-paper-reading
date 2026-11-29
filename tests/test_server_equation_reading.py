@@ -85,6 +85,52 @@ class EquationReadingTests(TestCase):
         self.assertEqual(self.prepare()[0], "result")
         self.assertEqual(len(self.calls), 2)
 
+    def test_prerequisites_and_equations_check_both_orders_on_the_marked_page(self):
+        reading = ["The first result continues here.\nSecond column.", "Material on another page."]
+        layout = ["The first result Second column.\ncontinues here.", reading[1]]
+        source = service.PaperMaterial("\n\n".join(reading), reading, layout_pages=layout)
+        self.mock("server.service._pdf_material", return_value=source)
+        anchors = ["result continues", "result Second column."]
+        def where(quote):
+            return {"ids": [], "page": 1, "quote": quote}
+
+        item = requirements()["items"][0]
+        items = [{**item, "name": f"Result {i}", "where": where(quote)}
+                 for i, quote in enumerate(anchors, 1)]
+        self.backend.responses = [{"items": items}]
+        with patch.object(self.backend, "generate_images", return_value={"equations": [
+            {**ROW, "label": str(i), "before": quote}
+            for i, quote in enumerate([*anchors, reading[1], "Second column. The first result"], 1)
+        ]}) as images:
+            kind, result = self.finish(self.app.prepare_prerequisites(PAPER))
+        self.assertEqual(kind, "result", result)
+        self.assertEqual([entry["where"] for entry in result["items"]], [where(quote) for quote in anchors])
+        self.assertEqual([row["label"] for row in self.app.content(PAPER)["equations"]], ["1", "2"])
+        for prompt in (images.call_args.args[0], self.material(self.backend.prompts[0])["paper_text"]):
+            self.assertIn(reading[0], prompt)
+            self.assertNotIn(anchors[1], prompt)
+
+    def test_layout_only_caches_survive_a_change_in_extraction_order(self):
+        # The original extractor saw only layout text. Both caches use its anchor.
+        layout = SOURCE + "\nA continuation."
+        old_source = service.PaperMaterial(layout, [layout])
+        extraction = self.mock("server.service._pdf_material", return_value=old_source)
+        self.assertEqual(self.prepare()[0], "result")
+        cache_paths = [self.path / name for name in ("prerequisites.json", "equations.json")]
+        cached = [path.read_bytes() for path in cache_paths]
+
+        reading = "Synthetic model\nA continuation.\nsource text."
+        extraction.return_value = service.PaperMaterial(reading, [reading], layout_pages=[layout])
+        kind, result = self.prepare()
+        self.assertEqual(kind, "result", result)
+        self.assertEqual(result["items"][0]["where"]["quote"], SOURCE)
+        kind, result = self.turn(fixtures.overview(), "continue")
+        self.assertEqual(kind, "result", result)
+        self.assertEqual(self.material(self.backend.prompts[-1])["pdf_equations"], [ROW])
+        self.assertEqual(len(self.backend.prompts), 2)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual([path.read_bytes() for path in cache_paths], cached)
+
     def test_replaced_pdf_during_reading_does_not_save_an_old_explanation(self):
         def replace_source(prompt, schema):
             self.pdf.write_bytes(b"%PDF new version while reading")

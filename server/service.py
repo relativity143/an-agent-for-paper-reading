@@ -22,7 +22,8 @@ from .backends import (BackendError, InvalidModelOutput, create_backend, backend
 from .config import load_config
 from .settings import public_settings, prepare_settings_change
 from .catalog import paper_catalog
-from .schema import explanation_schema, validate_explanation
+from .schema import FieldValidationError, explanation_schema, validate_explanation
+from .validation_details import validation_detail, validation_reason, write_diagnostic
 from . import records
 from . import map_layout
 from . import prerequisites as prerequisite_analysis
@@ -39,6 +40,7 @@ sys.modules[spec.name] = core
 spec.loader.exec_module(core)
 MAX_PAPER_CHARS = 160_000
 MAX_PROMPT_CHARS = 260_000
+_INVALID_OUTPUT = "模型输出连续两次未通过格式、字段或原文定位校验，本轮未保存。"
 
 
 def public_source_url(data):
@@ -135,22 +137,37 @@ def _compact_pdf_page(text):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip("\n")
 
 
+@dataclass
+class _PDFPageViews:
+    reading: list[str]
+    layout: list[str]
+
+
+def _poppler_pages(executable, path, target, *options):
+    subprocess.run([executable, *options, "-enc", "UTF-8", str(path), str(target)],
+                   check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pages = target.read_text(encoding="utf-8").split("\f")
+    if pages and not pages[-1].strip():
+        pages.pop()
+    return [_compact_pdf_page(page) for page in pages]
+
+
 def _extract_pdf_pages(path):
-    """Preserve physical page boundaries independently of text printed on the page."""
+    """Use reading order for prompts, retaining layout only as evidence on the same page."""
     executable = shutil.which("pdftotext")
     if executable:
         with tempfile.TemporaryDirectory(prefix="paperread-pdf-") as temporary:
-            target = Path(temporary) / "text.txt"
             try:
-                subprocess.run([executable, "-layout", "-enc", "UTF-8", str(path), str(target)],
-                               check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except (subprocess.SubprocessError, OSError) as error:
+                pages = _poppler_pages(executable, path, Path(temporary) / "layout.txt", "-layout")
+            except (subprocess.SubprocessError, OSError, UnicodeError) as error:
                 raise ValueError("PDF 文字抽取失败；请提供可复制文字的 PDF 或 arXiv HTML。") from error
-            # Layout padding is not reading content; check the compacted text,
-            # not the raw output's byte count, against the context budget.
-            pages = target.read_text(encoding="utf-8").split("\f")
-            if pages and not pages[-1].strip():
-                pages.pop()
+            try:
+                reading = _poppler_pages(executable, path, Path(temporary) / "reading.txt")
+            except (subprocess.SubprocessError, OSError, UnicodeError):
+                reading = []
+            if (reading and len(reading) == len(pages) and all(len(page) >= 20 for page in reading)
+                    and reading != pages):
+                return _PDFPageViews(reading, pages)
     else:
         try:
             from pypdf import PdfReader
@@ -160,10 +177,9 @@ def _extract_pdf_pages(path):
             reader = PdfReader(str(path))
             if len(reader.pages) > 800:
                 raise ValueError("too many pages")
-            pages = [page.extract_text() or "" for page in reader.pages]
+            pages = [_compact_pdf_page(page.extract_text() or "") for page in reader.pages]
         except Exception as error:
             raise ValueError("PDF 文字抽取失败；请使用未加密且含文字层的原件。") from error
-    pages = [_compact_pdf_page(page) for page in pages]
     if not pages or any(len(text) < 20 for text in pages):
         raise ValueError("PDF 含无法读取的页面；目前不支持 OCR，不能据此生成全文导读。")
     return pages
@@ -171,9 +187,12 @@ def _extract_pdf_pages(path):
 
 def _pdf_material(path):
     pages = _extract_pdf_pages(path)
+    layout = None
+    if isinstance(pages, _PDFPageViews):
+        pages, layout = pages.reading, pages.layout
     text = "\n\n".join(f"[PDF 第 {i} 页]\n{page}" for i, page in enumerate(pages, 1))
     _check_paper_length(text, pdf=True)
-    return PaperMaterial(text, pages)
+    return PaperMaterial(text, pages, layout_pages=layout)
 
 
 def extract_pdf(path):
@@ -506,7 +525,11 @@ class Application:
 
     def _call_model(self, task, backend, prompt, schema):
         with self._model_progress(task):
-            return backend.generate(prompt, schema)
+            try:
+                return backend.generate(prompt, schema)
+            except InvalidModelOutput:
+                # An unparseable completed reply follows the same path as a non-object.
+                return None
 
     def _read_source(self, path, data, *, for_generation=False, requested_page=None):
         if data.get("source") not in {"pdf_only", "local_pdf"}:
@@ -531,7 +554,7 @@ class Application:
         with self._model_progress(task):
             source.equations = pdf_equations.prepare(
                 path, self.pdf_path(path.name), source.pages, backend, task,
-                expected_sha256=source.pdf_sha256, commit_lock=self.lock)
+                expected_sha256=source.pdf_sha256, commit_lock=self.lock, page_views=source.page_views)
         return build() if source.equations else prompt
 
     def _prepare_prerequisites(self, task, path):
@@ -569,6 +592,7 @@ class Application:
                     return prompt
 
                 prompt = self._prompt_with_equations(task, path, backend, source, build)
+                reasons = []
                 for attempt in range(2):
                     task.cancellation.check()
                     _check_prompt_length(prompt, "基础清单修正超过上下文上限，本轮未保存。", pdf=pages is not None)
@@ -579,9 +603,12 @@ class Application:
                         source.check_quotes(result)
                         break
                     except ValueError as error:
+                        reason = validation_reason(error, raw, pdf=pages is not None)
+                        reasons.append(reason)
                         if attempt:
-                            raise ValueError("模型两次返回的基础清单缺项或无法定位，本轮未保存。") from error
-                        prompt += "\n上次基础清单校验未通过：" + str(error) + "。请按原文修正，返回完整对象。"
+                            return self._generation_error(task, "模型两次返回的基础清单缺项或无法定位，本轮未保存。",
+                                                          path=path, reasons=reasons)
+                        prompt += "\n上次基础清单校验未通过：" + reason + " 请按原文修正，返回完整对象。"
                         task.emit("status", "基础清单不完整，正在修正一次。")
                 with core.file_lock(path / ".agent.lock"), self.lock:
                     task.cancellation.check()
@@ -903,7 +930,8 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
         with cancellation_context(task.cancellation):
             self._generate_scoped(task, path, data, request)
 
-    def _generation_error(self, task, message):
+    def _generation_error(self, task, message, *, path=None, reasons=None):
+        detail = None
         with self.lock:
             # Failed cleanup can also originate from a timeout/normal CLI exit,
             # rather than the cancel endpoint. Retain its retryable ownership.
@@ -912,7 +940,12 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                 message = "模型进程或连接尚未完全退出，请再次停止或关闭启动窗口。"
             elif task.cancellation.is_set():
                 message = "已停止这一轮。"
+            elif reasons:
+                detail = validation_detail(reasons)
+                task.emit("error_detail", detail)
             task.emit("error", message)
+        if detail is not None:
+            write_diagnostic(path, detail, core)
 
     def _generate_scoped(self, task, path, data, request):
         try:
@@ -978,8 +1011,7 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                         raise ValueError("当前主线已讲完。可以选中原文提问，或使用读完之后的阶段。")
             task.emit("status", "按本次说明核对原文，整理必要基础。")
             source = self._read_source(path, data, for_generation=True, requested_page=effective.get("page"))
-            claude_pdf_point = (self.backend_info.get("backend") == "claude"
-                               and kind == "point" and source.pages is not None)
+            pdf_point = kind == "point" and source.pages is not None
 
             def build():
                 if stage_mode:
@@ -989,6 +1021,7 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                                     current_explanations=current_explanations, record=record, source=source)
 
             prompt, pages = self._prompt_with_equations(task, path, backend, source, build)
+            reasons = []
             result = None
             for attempt in range(2):
                 task.emit("status", {"overview": "生成导读。", "recap": "按实际讲解整理回顾与术语表。",
@@ -1001,19 +1034,15 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                         raise ValueError("服务正在关闭，本轮已取消。")
                 _check_prompt_length(prompt, "修正提示超过上下文上限，本轮未保存。", pdf=pages is not None)
                 schema = stages.schema(kind) if stage_mode else explanation_schema(kind, pdf_pages=pages)
-                try:
-                    raw = self._call_model(task, backend, prompt, schema)
-                except InvalidModelOutput:
-                    # A completed, unparseable reply follows the same repair path as a non-object.
-                    raw = None
+                raw = self._call_model(task, backend, prompt, schema)
                 task.cancellation.check()
                 try:
                     if not isinstance(raw, dict):
-                        raise ValueError("输出必须是有效的 JSON 对象。")
+                        raise FieldValidationError("stage" if stage_mode else "explanation", "expected object")
                     value = dict(raw, id=uuid.uuid4().hex, paper=path.name)
                     value.pop("asked", None)
                     if value.get("type") != kind:
-                        raise ValueError("讲解类型不符。")
+                        raise FieldValidationError("type", "讲解类型不符。")
                     if stage_mode:
                         result = stages.validate(value, kind=kind, paper=path.name, valid_ids=source_ids(data),
                             pages=pages, record=record, history=self._displayed_history(state),
@@ -1022,27 +1051,33 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                     else:
                         result = validate_explanation(value, paper=path.name, valid_ids=source_ids(data), pdf=pages is not None)
                         self._check_result(result, effective, state, data, pages, record=record)
-                    repair = source.prepare_quote_repair(result) if claude_pdf_point and not attempt else None
+                    repair = source.prepare_quote_repair(result) if pdf_point and not attempt else None
                     if repair is None:
                         source.check_quotes(result)
                 except ValueError as error:
+                    reason = validation_reason(error, raw, pdf=pages is not None)
+                    reasons.append(reason)
                     if attempt:
-                        raise ValueError("模型输出连续两次未通过格式、字段或原文定位校验，本轮未保存。") from error
-                    # Validation messages contain field names, never raw model text.
-                    prompt += "\n上次输出校验未通过：" + str(error) + "。请按提供的真实材料修正，输出完整对象。"
+                        return self._generation_error(task, _INVALID_OUTPUT, path=path, reasons=reasons)
+                    prompt += "\n上次输出校验未通过：" + reason + " 请按提供的真实材料修正，输出完整对象。"
                     task.emit("status", "讲解结构或定位不完整，正在修正一次。")
                     continue
                 if repair is not None:
                     # This call uses the one repair attempt. Only quote strings can change.
                     task.cancellation.check()
-                    task.emit("status", "讲解已生成，正在原页核对引文。")
+                    reasons.append(validation_reason(repair.first_error()))
+                    task.emit("status", "正在原页核对讲解中的引文。")
+                    patch = self._call_model(task, backend, repair.prompt, repair.schema)
+                    task.cancellation.check()
                     try:
-                        patch = self._call_model(task, backend, repair.prompt, repair.schema)
-                        task.cancellation.check()
                         result = repair.apply(result, patch)
                         source.check_quotes(result)
-                    except (InvalidModelOutput, ValueError) as error:
-                        raise ValueError("Claude 未能用指定页的原文核实讲解引文，本轮未保存。") from error
+                    except ValueError as error:
+                        reasons.append(validation_reason(error))
+                        # Preserve the terminal string each backend previously sent.
+                        message = ("Claude 未能用指定页的原文核实讲解引文，本轮未保存。"
+                                   if self.backend_info.get("backend") == "claude" else _INVALID_OUTPUT)
+                        return self._generation_error(task, message, path=path, reasons=reasons)
                 break
             result["asked"] = ({name: effective.get(name) for name in ("quote", "question", "where", "page")}
                                if kind == "point" and effective["mode"] == "ask" else None)
@@ -1085,32 +1120,37 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                     self.active.pop(path.name, None)
 
     def _check_result(self, result, request, state, data, pages, *, record=None):
-        def check_pages(value):
+        def check_pages(value, path):
             if isinstance(value, dict):
-                if pages is not None and type(value.get("page")) is int and value["page"] > pages:
-                    raise ValueError("PDF 页码越界。")
-                if pages is not None:
-                    references = value.get("in_this_paper_where", []) + ([value["explained_at"]] if value.get("explained_at") else [])
-                    if any(int(re.search(r"\d+", reference)[0]) > pages for reference in references):
-                        raise ValueError("PDF 基础引用页码越界。")
-                for child in value.values():
-                    check_pages(child)
+                if type(value.get("page")) is int and value["page"] > pages:
+                    raise FieldValidationError(path + ".page", "PDF 页码越界。", page=value["page"])
+                # The schema checker already rejected unknown keys and invalid reference labels.
+                for name, child in value.items():
+                    check_pages(child, path + "." + name)
             elif isinstance(value, list):
-                for child in value:
-                    check_pages(child)
-        check_pages(result)
+                for index, child in enumerate(value):
+                    check_pages(child, f"{path}[{index}]")
+            elif isinstance(value, str) and (path.endswith(".explained_at") or ".in_this_paper_where[" in path):
+                digits = re.search(r"\d+", value)[0]
+                page = int(digits) if len(digits) <= 10 else None
+                if page is None or page > pages:
+                    raise FieldValidationError(path, "PDF 基础引用页码越界。", page=page)
+        if pages is not None:
+            check_pages(result, "explanation")
         record = self._record(state) if record is None else record
         indexed = {item["name"].casefold(): item for item in record["concepts"]}
-        for assumption in result.get("assumes", []):
+        for index, assumption in enumerate(result.get("assumes", [])):
             actual = indexed.get(assumption["concept"].strip().casefold())
             status, where = (actual["status"], actual["where"]) if actual else ("new", None)
             if assumption["status"] != status or assumption.get("explained_at") != where:
-                raise ValueError("assumes 的 status 和 explained_at 必须与本次确认的概念记录一致；未记录的使用 new/null。")
+                field = "status" if assumption["status"] != status else "explained_at"
+                raise FieldValidationError(f"explanation.assumes[{index}].{field}",
+                                           "须与本次确认的概念记录一致；未记录的使用 new/null。")
         if result.get("previously"):
-            raise ValueError("本次不沿用旧学习记录，previously 必须为空数组。")
+            raise FieldValidationError("explanation.previously", "本次不沿用旧学习记录，previously 必须为空数组。")
         if result["type"] == "overview":
             if not 3 <= len(result["route"]["steps"]) <= 7:
-                raise ValueError("导读需要 3–7 个主线步骤。")
+                raise FieldValidationError("explanation.route.steps", "导读需要 3–7 个主线步骤。")
             return
         # Reject unusable concept names/capacity before producing a card whose
         # displayed receipt could never be recorded.
@@ -1122,24 +1162,25 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
             last = self._repeat_target(state, request)
             target = last["where"]
             if result["progress"].get("step") != last["progress"].get("step"):
-                raise ValueError("重讲同一点时 progress.step 必须保持不变。")
+                raise FieldValidationError("explanation.progress.step", "重讲同一点时 progress.step 必须保持不变。")
         elif self._mainline(state):
             last = self._mainline(state)[-1]
             next_item = last.get("next") if last["type"] == "overview" else last["progress"].get("next")
             target = next_item.get("where") if next_item else None
         if target:
             if target.get("ids") and not set(target["ids"]) & set(result["where"]["ids"]):
-                raise ValueError("讲解跳过了待讲的原文位置。")
+                raise FieldValidationError("explanation.where.ids", "讲解跳过了待讲的原文位置。")
             if target.get("page") and target["page"] != result["where"].get("page"):
-                raise ValueError("讲解跳过了待讲的 PDF 页。")
+                raise FieldValidationError("explanation.where.page", "讲解跳过了待讲的 PDF 页。",
+                                           page=result["where"].get("page"))
         allowed = {data.get("source_url")}
         for reference in data.get("references", []):
             for link in reference.get("links", []):
                 allowed.add(link if isinstance(link, str) else link.get("url"))
-        for concept in result["concepts"]:
-            for source in concept["sources"]:
+        for i, concept in enumerate(result["concepts"]):
+            for j, source in enumerate(concept["sources"]):
                 if source["url"].split("#")[0] not in {url.split("#")[0] for url in allowed if url}:
-                    raise ValueError("引用来源没有提供或核验。")
+                    raise FieldValidationError(f"explanation.concepts[{i}].sources[{j}].url", "引用来源没有提供或核验。")
 
     def _save_outline(self, path, result):
         target = path / "outline.md"

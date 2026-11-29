@@ -14,6 +14,16 @@ class ValidationError(ValueError):
     """An explanation violates the frontend's structural contract."""
 
 
+class FieldValidationError(ValidationError):
+    """A validator-owned schema path and rule, safe to show without model values."""
+
+    def __init__(self, field, rule, *, page=None):
+        super().__init__(f"{field}: {rule}")
+        self.field = field
+        self.rule = rule
+        self.page = page
+
+
 _STATUSES = ["new", "known", "explained", "unsure"]
 _MAX_ENUMERATED_PDF_PAGES = 100
 _HTML_ID = re.compile(r"^[^\s\x00-\x1f\x7f<>\"'`#]+$")
@@ -142,8 +152,8 @@ def explanation_schema(kind: str, *, pdf_pages: int | None = None) -> dict:
     return result
 
 
-def _fail(path, message):
-    raise ValidationError(f"{path}: {message}")
+def _fail(path, message, *, page=None):
+    raise FieldValidationError(path, message, page=page)
 
 
 def _check_shape(value, schema, path):

@@ -1,4 +1,4 @@
-"""PDF point answers keep their content when Claude corrects individual source quotes."""
+"""PDF point answers keep their content when a model corrects individual source quotes."""
 import json
 from unittest import TestCase
 from unittest.mock import patch
@@ -156,25 +156,24 @@ class ClaudeQuoteRepairTests(TestCase):
                 self.assertEqual(self.app.history(PAPER), history)
                 self.assertEqual(self.app.record(PAPER), record)
 
-    def test_non_claude_backends_keep_the_full_prompt_schema_and_retry(self):
+    def test_codex_and_api_repair_a_quote_without_regenerating_the_explanation(self):
         for backend in ("codex", "api"):
             with self.subTest(backend=backend):
                 self.app.backend_info["backend"] = backend
                 self.generate.reset_mock()
                 first_answer = point()
                 first_answer["where"]["quote"] = SECOND
-                replacement = point()
-                replacement["intro"] = "The second full answer replaced the first."
-                kind, result = self.turn([first_answer, replacement])
+                patches = {"repairs": [repair("/where/quote", "p1s2")]}
+                kind, result = self.turn([first_answer, patches])
                 self.assertEqual(kind, "result", result)
-                self.assertEqual(result["intro"], replacement["intro"])
+                self.assertEqual(result["where"]["quote"], FIRST)
+                self.assertEqual(result["intro"], first_answer["intro"])
                 self.assertEqual(self.generate.call_count, 2)
                 initial, retry = (call.args for call in self.generate.call_args_list)
                 self.assertEqual(initial[1], service.explanation_schema("point", pdf_pages=len(PAGES)))
-                self.assertEqual(retry[1], initial[1])
+                self.assertEqual(retry[1]["required"], ["repairs"])
                 self.assertIn(THIRD, initial[0])
-                self.assertTrue(retry[0].startswith(initial[0] + "\n"))
-                self.assertIn("输出完整对象", retry[0][len(initial[0]):])
+                self.assertNotIn(THIRD, retry[0])
                 self.app.acknowledge(PAPER, result["id"])
 
     def test_other_validation_failures_use_one_full_retry_for_claude(self):

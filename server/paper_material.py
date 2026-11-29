@@ -7,30 +7,65 @@ import re
 from . import pdf_equations
 
 
+class QuoteValidationError(ValueError):
+    """A source-location failure safe to show or persist without quoting model output."""
+
+    def __init__(self, path, page, *, repair=False):
+        fields = {"where", "progress", "next", "highlights", "question", "model",
+                  "items", "conclusions", "steps", "covered", "off_route"}
+        field = ""
+        for part in path:
+            if isinstance(part, str) and part in fields:
+                field += ("." if field else "") + part
+            elif type(part) is int and 0 <= part <= 10**9:
+                field += f"[{part}]"
+            else:
+                field = ""
+                break
+        self.field = field + ".quote" if field else "quote"
+        self.page = page if type(page) is int and 0 < page <= 10**9 else None
+        page_label = f"（PDF 第 {self.page} 页）" if self.page is not None else ""
+        message = (_INVALID_REPAIR if repair else "PDF 的 quote 须摘录标注页逐页原文中的文字。")
+        super().__init__(f"{self.field}{page_label}：{message}")
+
+
 @dataclass
 class PaperMaterial:
     text: str
     pages: list[str] | None = None
     equations: list[dict] = field(default_factory=list)
     pdf_sha256: str | None = None
+    layout_pages: list[str] | None = None
 
     @property
     def page_count(self):
         return len(self.pages) if self.pages is not None else None
 
+    def page_views(self, page):
+        """Distinct texts of this physical page, starting with the text used in prompts."""
+        if not self.pages or type(page) is not int or not 1 <= page <= len(self.pages):
+            return ()
+        reading = self.pages[page - 1]
+        if self.layout_pages is not None and len(self.layout_pages) == len(self.pages):
+            layout = self.layout_pages[page - 1]
+            if reading != layout:
+                return reading, layout
+        return (reading,)
+
+    def quote_on_page(self, quote, page):
+        return any(pdf_equations.quote_on_page(quote, text) for text in self.page_views(page))
+
     def _invalid_locations(self, response):
         if self.pages is None:
             return
         for path, location in _locations(response):
-            page = location["page"]
-            if (type(page) is not int or not 1 <= page <= len(self.pages)
-                    or not pdf_equations.quote_on_page(location["quote"], self.pages[page - 1])):
+            if not self.quote_on_page(location["quote"], location["page"]):
                 yield path, location
 
     def check_quotes(self, response):
         """Check PDF locations against their original page, never reconstructed LaTeX."""
-        if next(self._invalid_locations(response), None) is not None:
-            raise ValueError("PDF 的 quote 须摘录标注页逐页原文中的文字。")
+        for path, location in self._invalid_locations(response):
+            raise QuoteValidationError(path, location["page"])
 
     def prepare_quote_repair(self, response):
         """Build a bounded request after a PDF point passes all non-quote checks."""
@@ -38,6 +73,7 @@ class PaperMaterial:
             return None
 
         targets, pages = {}, {}
+        layout_rows = {}
         for path, location in self._invalid_locations(response):
             page, quote = location["page"], location["quote"]
             if (len(targets) >= 8 or type(page) is not int or not 1 <= page <= len(self.pages)
@@ -59,14 +95,28 @@ class PaperMaterial:
             pointer = "/" + "/".join(map(str, (*path, "quote")))
             targets[pointer] = _QuoteTarget(path, page, quote, claim)
             pages[page] = text
+            views = self.page_views(page)
+            if len(views) == 2 and len(views[1]) <= _MAX_REPAIR_BYTES:
+                # A rejected table citation can contain a genuine layout row plus an
+                # invented suffix. Offer only that exact row from the other view.
+                rows = (line.strip() for line in views[1].splitlines())
+                row = max((line for line in rows if 0 < len(line) <= _MAX_QUOTE_CHARS
+                           and line in quote and any(c.isalnum() for c in line)
+                           and not pdf_equations.quote_on_page(line, text)), key=len, default=None)
+                if row:
+                    layout_rows.setdefault(page, []).append(row)
         if not targets or sum(map(len, pages.values())) > _MAX_REPAIR_BYTES:
             return None
-        repair = _QuoteRepair(targets, pages)
-        try:
-            request_bytes = len(repair.prompt.encode("utf-8")) + len(json.dumps(repair.schema).encode("utf-8"))
-        except UnicodeEncodeError:
-            return None
-        return repair if request_bytes <= _MAX_REPAIR_BYTES else None
+        # Preserve a reading-only repair that was already within the request limit.
+        for extra in ([layout_rows, {}] if layout_rows else [{}]):
+            repair = _QuoteRepair(targets, pages, extra, self)
+            try:
+                request_bytes = len(repair.prompt.encode("utf-8")) + len(json.dumps(repair.schema).encode("utf-8"))
+            except UnicodeEncodeError:
+                return None
+            if request_bytes <= _MAX_REPAIR_BYTES:
+                return repair
+        return None
 
 
 def _locations(value, path=()):
@@ -128,14 +178,13 @@ def _page_segments(text):
 
 
 class _QuoteRepair:
-    def __init__(self, targets, pages):
+    def __init__(self, targets, pages, layout_rows, source):
         self.targets = targets
-        self.pages = pages
-        self.segments = {
-            page: {f"p{page}s{number}": segment
-                   for number, segment in enumerate(_page_segments(pages[page]), 1)}
-            for page in sorted(pages)
-        }
+        self.source = source
+        self.segments = {}
+        for page in sorted(pages):
+            excerpts = [*_page_segments(pages[page]), *dict.fromkeys(layout_rows.get(page, []))]
+            self.segments[page] = {f"p{page}s{number}": segment for number, segment in enumerate(excerpts, 1)}
         material = {
             "targets": [{"path": path, "page": target.page, "claim": target.claim,
                          "rejected_quote": target.rejected_quote} for path, target in targets.items()],
@@ -143,7 +192,7 @@ class _QuoteRepair:
                       for page, segments in self.segments.items()],
         }
         self.prompt = (
-            "为每个目标核对其标注页。原页片段按原文顺序列出，请选直接支持 claim 所述内容、"
+            "为每个目标核对其标注页。请从原页片段中选直接支持 claim 所述内容、"
             "对应 rejected_quote 原意的一段。rejected_quote 是待核对的引文，措辞可以有误。"
             "每个 path 恰好返回一次，只填 path 和该段的 segment_id。证据不足、仅主题相近、"
             "需要拼接多段或更改页码才能支持时，segment_id 填 null。不要抄写、改写或补全原文。"
@@ -160,28 +209,40 @@ class _QuoteRepair:
             }},
         }
 
+    def first_error(self):
+        target = next(iter(self.targets.values()))
+        return QuoteValidationError(target.location_path, target.page)
+
+    def _repair_error(self, pointer=None):
+        target = self.targets.get(pointer) or next(iter(self.targets.values()))
+        return QuoteValidationError(target.location_path, target.page, repair=True)
+
     def apply(self, response, raw):
         """Accept only a complete set of verbatim replacements on the original pages."""
         if not isinstance(raw, dict) or set(raw) != {"repairs"}:
-            raise ValueError(_INVALID_REPAIR)
+            raise self._repair_error()
         rows = raw["repairs"]
-        if not isinstance(rows, list) or len(rows) != len(self.targets):
-            raise ValueError(_INVALID_REPAIR)
+        if not isinstance(rows, list):
+            raise self._repair_error()
         replacements = {}
         for row in rows:
             if not isinstance(row, dict) or set(row) != {"path", "segment_id"}:
-                raise ValueError(_INVALID_REPAIR)
+                raise self._repair_error()
             path, identifier = row["path"], row["segment_id"]
             if not isinstance(path, str) or path not in self.targets or path in replacements:
-                raise ValueError(_INVALID_REPAIR)
+                raise self._repair_error(path if isinstance(path, str) else None)
             page = self.targets[path].page
             if not isinstance(identifier, str) or identifier not in self.segments[page]:
-                raise ValueError(_INVALID_REPAIR)
+                raise self._repair_error(path)
             quote = self.segments[page][identifier]
-            if (not any(char.isalnum() for char in quote) or quote not in self.pages[page]
-                    or not pdf_equations.quote_on_page(quote, self.pages[page])):
-                raise ValueError(_INVALID_REPAIR)
+            if (not any(char.isalnum() for char in quote)
+                    or not any(quote in text for text in self.source.page_views(page))
+                    or not self.source.quote_on_page(quote, page)):
+                raise self._repair_error(path)
             replacements[path] = quote
+        for pointer in self.targets:
+            if pointer not in replacements:
+                raise self._repair_error(pointer)
 
         result = deepcopy(response)
         for path, quote in replacements.items():
@@ -190,7 +251,7 @@ class _QuoteRepair:
             for part in target.location_path:
                 location = location[part]
             if location["page"] != target.page or location["quote"] != target.rejected_quote:
-                raise ValueError(_INVALID_REPAIR)
+                raise self._repair_error(path)
             location["quote"] = quote
         return result
 

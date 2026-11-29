@@ -220,6 +220,20 @@ class HttpTests(unittest.TestCase):
         self.assertNotIn(b"token-secret", body)
         self.assertNotIn(b"model-config", body)
 
+    def test_validation_details_are_json_before_the_terminal_error_and_resume_by_id(self):
+        reasons = ["第 1 次：where.quote（第 3 页）须摘录原文。", "第 2 次：where.quote 无效。"]
+        self.app.events = [(1, "status", "生成讲解。"), (2, "error_detail", {"reasons": reasons}),
+                           (3, "error", "本轮未保存。")]
+        url = "/api/tasks/task-1/events"
+        status, _, body = self.request("GET", url, headers={"Last-Event-ID": "1"})
+        self.assertEqual(status, 200)
+        detail, terminal = body.decode().strip().split("\n\n")
+        self.assertEqual(detail.splitlines()[:2], ["id: 2", "event: error_detail"])
+        self.assertEqual(json.loads(detail.splitlines()[2].removeprefix("data: ")), {"reasons": reasons})
+        self.assertEqual(terminal, "id: 3\nevent: error\ndata: 本轮未保存。")
+        resumed = self.request("GET", url, headers={"Last-Event-ID": "2"})[2]
+        self.assertEqual(resumed.decode().strip(), terminal)
+
     def test_static_pdf_and_no_private_file_access(self):
         self.assertIn(b"Local reader", self.request("GET", "/")[2])
         status, headers, body = self.request("GET", "/app.js")
