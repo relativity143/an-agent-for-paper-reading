@@ -156,8 +156,9 @@ function routeList(items, extraClass) {
 export function glossaryTable(entries) {
   const rows = (entries || []).map((g) => `
     <tr><th scope="row">${renderInline(g.term || '')}
-    <span class="pill pill-${g.status === 'untaught' ? 'other' : escapeHtml(g.status || 'other')}">${GLOSSARY_STATUS[g.status] || escapeHtml(String(g.status || ''))}</span></th>
-    <td>${renderInline(g.meaning || '')}</td>
+    <span class="pill pill-${g.status === 'untaught' ? 'other' : escapeHtml(g.status || 'other')}">${GLOSSARY_STATUS[g.status] || escapeHtml(String(g.status || ''))}</span>
+    ${g.auto ? '<span class="glossary-auto">取自讲解</span>' : ''}</th>
+    <td>${renderInline(g.meaning || '')}${g.more ? `<details class="glossary-more"><summary>讲解里的原话</summary>${renderBlocks(g.more)}</details>` : ''}</td>
     <td>${whereText(g.first_seen)}</td><td>${g.explained_at ? whereText(g.explained_at) : '—'}</td></tr>`).join('');
   return rows ? `<div class="table-wrap"><table class="glossary">
     <thead><tr><th scope="col">术语或符号</th><th scope="col">本文中的意思</th><th scope="col">首次出现</th><th scope="col">讲过的位置</th></tr></thead>
@@ -287,7 +288,8 @@ export function pendingCard() {
 
 // 出错提示。可以带一个按钮（如“恢复”“再试一次”）。
 // action 可以是一个按钮，也可以是几个按钮的数组。
-export function errorCard(message, action, detail) {
+// reasons：后端写明的没通过的校验（error_detail 事件），一条一行显示。
+export function errorCard(message, action, detail, reasons) {
   const card = document.createElement('div');
   card.className = 'card card-error';
   card.setAttribute('role', 'alert');
@@ -299,6 +301,16 @@ export function errorCard(message, action, detail) {
     summary.className = 'status';
     summary.textContent = detail;
     card.append(summary);
+  }
+  if (Array.isArray(reasons) && reasons.length) {
+    const list = document.createElement('ul');
+    list.className = 'error-reasons';
+    for (const reason of reasons) {
+      const item = document.createElement('li');
+      item.textContent = reason.slice(0, 300);
+      list.append(item);
+    }
+    card.append(list);
   }
   const actions = [].concat(action || []);
   if (actions.length) {

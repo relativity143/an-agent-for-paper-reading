@@ -50,6 +50,7 @@ function watchTask(url, onStatus, onActivity) {
   return new Promise((resolve, reject) => {
     const events = new EventSource(url);
     let failures = 0, lastActivity = '';
+    let reasons = []; // error_detail：后端写明的、哪几条校验没过（只有我们自己的校验说明，不含模型原文）
     const finish = (settle, value) => { events.close(); settle(value); };
     events.addEventListener('open', () => {
       if (failures) onActivity?.(lastActivity ? `已重新连接 · 上次状态：${lastActivity}` : '已重新连接，等待状态更新');
@@ -74,10 +75,18 @@ function watchTask(url, onStatus, onActivity) {
         finish(reject, new ApiError('收到的讲解不是有效的数据。', 'model'));
       }
     });
+    events.addEventListener('error_detail', (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        reasons = Array.isArray(data.reasons) ? data.reasons.filter((r) => typeof r === 'string' && r.trim()).slice(0, 4) : [];
+      } catch { reasons = []; }
+    });
     events.addEventListener('error', (event) => {
       if (typeof event.data === 'string') {
         // 后端明确告知这一轮失败了。
-        finish(reject, new ApiError(event.data || '这一轮没有讲成。', 'model'));
+        const failure = new ApiError(event.data || '这一轮没有讲成。', 'model');
+        failure.reasons = reasons;
+        finish(reject, failure);
         return;
       }
       failures += 1;

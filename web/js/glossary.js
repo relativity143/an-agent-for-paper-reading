@@ -1,6 +1,7 @@
-// 顶栏的“术语表”：随时打开这篇论文最新一份回顾里的术语表（接口约定 4.10 节）。
-// 术语表本身由“回顾”那一轮生成，要调用一次模型；这里只是把它单独拿出来看。
-// 每个词的状态按现在的概念记录重新对一遍：回顾之后在“记录”里改过的，这里马上看得到。
+// 顶栏的“术语表”：随时打开这篇论文的术语表（接口约定 4.10 节）。
+// 两个来源：最近一次“回顾”整理的术语表（模型写的简短说法），以及每一轮讲解里实际展开的概念，
+// 后者不用另外调用模型，每讲完一轮就自动补进来：意思取讲解里“在本文中”那一段的第一句，原话可以展开看。
+// 同一个词两边都有时用回顾的说法。每个词的状态按现在的概念记录重新对一遍。
 
 import { glossaryTable } from './cards.js';
 import { typeset } from './rich.js';
@@ -22,13 +23,59 @@ export function createGlossary({ explanations, record, linkWhere, jump, generate
   const dialog = document.getElementById('glossary-dialog');
   const body = document.getElementById('glossary-body');
 
-  function latest() {
-    const list = explanations();
-    let recap = null, after = 0;
-    for (const x of list) {
-      if (x.type === 'recap') { recap = x; after = 0; } else if (x.type === 'point') after += 1;
+  // 讲解的位置写成术语表里的位置文字：HTML 取第一个位置编号，PDF 写成“PDF 第 N 页”。
+  function whereOf(where) {
+    if (!where) return null;
+    if (Number.isInteger(where.page)) return `PDF 第 ${where.page} 页`;
+    return Array.isArray(where.ids) && where.ids[0] ? where.ids[0] : null;
+  }
+
+  // 表格里放多少：整段不长（120 字以内）就全放；长的话放前几句，凑够 60 字为止，全文可以展开看。
+  // 只取第一句不够：模型常把第一句写成“第 7 页引言从……说起”这样的位置说明。
+  function split(text) {
+    const whole = String(text || '').trim();
+    if (Array.from(whole).length <= 120) return { meaning: whole, more: null };
+    const sentences = whole.match(/[^。！？]+[。！？]?/g) || [whole];
+    let meaning = '';
+    for (const sentence of sentences) {
+      meaning += sentence;
+      if (Array.from(meaning).length >= 60) break;
     }
-    return { recap, after };
+    meaning = meaning.trim();
+    return { meaning, more: meaning.length < whole.length ? whole : null };
+  }
+
+  function collect() {
+    const list = explanations();
+    let recap = null;
+    for (const x of list) if (x.type === 'recap') recap = x;
+    const entries = new Map();
+    const put = (term, entry) => {
+      const id = key(term);
+      if (id && !entries.has(id)) entries.set(id, entry);
+    };
+    for (const g of (recap && recap.glossary) || []) put(g.term, { ...g });
+    let auto = 0;
+    for (const x of list) {
+      if (x.type === 'point') {
+        for (const c of x.concepts || []) {
+          if (!c || entries.has(key(c.name))) continue;
+          const { meaning, more } = split(c.in_this_paper);
+          put(c.name, { term: c.name, meaning, more, first_seen: (c.in_this_paper_where || [])[0] || null,
+            explained_at: whereOf(x.where), auto: true });
+          auto += 1;
+        }
+      } else if (x.type === 'deep') {
+        // 完整讲解里当场补讲的基础（taught 为真）也算讲过。
+        for (const f of x.foundations || []) {
+          if (!f || !f.taught || entries.has(key(f.name))) continue;
+          const { meaning, more } = split(f.use);
+          put(f.name, { term: f.name, meaning, more, first_seen: null, explained_at: whereOf(x.where), auto: true });
+          auto += 1;
+        }
+      }
+    }
+    return { recap, entries: [...entries.values()], auto };
   }
 
   // 状态以现在的记录为准；记录里没有的词是“未讲”，讲过的位置照回顾里写的。
@@ -41,29 +88,26 @@ export function createGlossary({ explanations, record, linkWhere, jump, generate
   }
 
   function render() {
-    const { recap, after } = latest();
+    const { recap, entries, auto } = collect();
     const parts = [];
-    const action = el('button', 'btn btn-small', recap ? '重新生成术语表' : '生成回顾与术语表');
+    const action = el('button', 'btn btn-small', recap ? '重新生成回顾' : '生成回顾，整理说法');
     action.type = 'button';
     action.disabled = !canGenerate();
-    action.title = action.disabled ? '现在正在生成，或者还不能请求，稍后再试。' : '';
+    action.title = action.disabled ? '现在正在生成，或者还不能请求，稍后再试。' : '会调用一次模型，同时给出一份“前面讲过什么”的回顾，出现在右边的讲解里。';
     action.addEventListener('click', () => { dialog.close(); generate(); });
-    const note = '会调用一次模型，同时给出一份“前面讲过什么”的回顾，出现在右边的讲解里。';
 
-    if (!recap) {
-      parts.push(el('p', '', '这篇论文还没有术语表。术语表是“回顾”那一轮整理出来的：按你实际读过的讲解，列出本篇用到的术语和符号、它们在本文里的意思、首次出现和讲过的位置。'));
-      parts.push(el('p', 'hint', note), action);
-    } else {
-      const entries = recap.glossary || [];
-      const head = el('div', 'glossary-head');
-      head.append(el('p', 'hint', after
-        ? `这份术语表来自较早的一次回顾，之后又讲了 ${after} 个点，新讲的词可能不在里面。`
-        : `共 ${entries.length} 条，来自最近一次回顾。`), action);
-      parts.push(head);
-      if (after) parts.push(el('p', 'hint', note));
+    const head = el('div', 'glossary-head');
+    let summary;
+    if (!entries.length) summary = '还没有讲过的概念。每讲完一轮，讲解里展开的概念会自动加进来。';
+    else if (!recap) summary = `共 ${entries.length} 条，都是从讲解里自动整理的。生成一次回顾，可以把说法整理得更简短。`;
+    else if (auto) summary = `共 ${entries.length} 条：${entries.length - auto} 条来自最近一次回顾，${auto} 条是讲解里讲过、回顾里还没有的，自动补入。`;
+    else summary = `共 ${entries.length} 条，来自最近一次回顾。`;
+    head.append(el('p', 'hint', summary), action);
+    parts.push(head);
+    if (entries.length) {
       const table = el('div', 'glossary-table');
-      table.innerHTML = glossaryTable(withCurrentStatus(entries)) || '<p class="hint">这次回顾没有列出术语。</p>';
-      parts.push(table, el('p', 'hint', '“已经会／讲过／还不懂”按现在的概念记录显示，在右上角的“记录”里可以改；记录里没有的词显示“未讲”。点位置可以跳到原文。'));
+      table.innerHTML = glossaryTable(withCurrentStatus(entries));
+      parts.push(table, el('p', 'hint', '“已经会／讲过／还不懂”按现在的概念记录显示，在右上角的“记录”里可以改；记录里没有的词显示“未讲”。标着“取自讲解”的，意思取自那一轮讲解里“在本文中”的一段，长的只放前几句，可以展开看全文。点位置可以跳到原文。'));
     }
     body.replaceChildren(...parts);
     linkWhere(body);

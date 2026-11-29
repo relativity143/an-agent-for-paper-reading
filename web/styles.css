@@ -602,3 +602,10 @@ span.math-display { display: block; margin: 6px 0; text-align: center; overflow-
 .glossary-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .glossary-head .hint { margin: 0; }
 .glossary-table { margin-top: 12px; }
+/* 错误卡片里，后端写明的没通过的校验 */
+.error-reasons { margin: 6px 0 0; padding-left: 1.2em; font-size: 13px; color: var(--ink-soft); }
+.glossary-auto { display: inline-block; margin-top: 4px; margin-left: 4px; font-size: 11px; font-weight: 400; color: var(--ink-soft); }
+.glossary-more { margin-top: 4px; font-size: 13px; color: var(--ink-soft); }
+.glossary-more summary { cursor: pointer; }
+.glossary-more p { margin: 4px 0; }
+.glossary td:last-child { white-space: nowrap; }

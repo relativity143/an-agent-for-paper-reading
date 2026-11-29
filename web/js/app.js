@@ -606,7 +606,7 @@ async function requestExplanation(request, questionInfo, restoreInput) {
       card.classList.add('card-stopped');
     } else {
       const failure = describeFailure(error);
-      card = errorCard(failure.message, failure.action, detail);
+      card = errorCard(failure.message, failure.action, detail, error.reasons);
     }
     els.cards.append(card);
     card.scrollIntoView({ block: 'end', behavior: 'smooth' });
