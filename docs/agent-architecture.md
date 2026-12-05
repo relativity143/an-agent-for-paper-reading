@@ -119,7 +119,10 @@ M1 不做：地图、讲过的概念记录区、旁问、反馈按钮的完整�
 - **必有字段由后端校验。** `intro`、`assumes`、`concepts`、`together`、`back_to_text`、`unexpanded`、`progress` 缺一不可；数组可以为空但不能省略，文字不能是空的。每个概念必须同时有 `in_this_paper` 和 `itself`，`in_this_paper_where` 至少一项。模型输出不合格时，后端让模型修正一次，仍不合格就返回 `error`，不保存也不把残缺的讲解交给前端。这样，讲解规则里“两栏不能省”“先讲在本文中的作用”这类要求由结构保证，不只靠提示词。
 - **后端还核对内容和实际情况是否相符。** 讲的位置必须是上一轮说的“接下来”的位置，或读者提问的位置；`assumes` 里 `new` 以外的状态必须和读者档案一致；`sources` 的链接必须是论文的来源网址或参考文献里已有的链接；导读的主线是 3 到 7 步；PDF 页码不能超过总页数。
 - **位置。** HTML 论文用 `ids`。PDF 论文的 `ids` 为空数组，用 `page`（文件里的第几页，从 1 开始）和 `quote`（原文片段）；概念里的位置（`in_this_paper_where`、`explained_at`）写成 `"PDF 第 2 页"`、`"page 2"` 或 `"p. 2"` 这样的文字。M1 的页面只按页跳转，不在 PDF 上画高亮。
-- **概念状态。** `assumes` 里的 `status` 按这篇论文的概念记录填（4.7 节）：`known`（读者说已经会）、`explained`（讲过）、`unsure`（读者说还不懂），记录里没有的是 `new`（这一轮要补）。`explained_at` 取记录里的位置，没有时为 `null`。
+- **概念状态。** `assumes` 里的 `status` 按这篇论文的概念记录填（4.7 节）：`known`（读者说已经会）、`explained`（讲过）、`unsure`（读者说还不懂），记录里没有的是 `new`。`explained_at` 取记录里的位置，没有时为 `null`。
+  读者主动提问时，`intro` 第一句直接回答。若问的是一个概念，把它放在 `concepts[0]`，说明它在本文中的作用和它本身的含义，即使它已记为 `known` 或 `explained`。其余基础只展开回答离不开的，通常至多再补一项。顺带用到的词放进 `assumes`，保留实际状态（包括 `unsure`），用一句 `note` 说明本轮用法。
+  收到显示回执时，读者点名要求重讲且实际讲到的 `known` 概念改记为 `explained`，并更新 `explained_in` 和 `where`。读者仍可点“这个我会”。普通“继续”、只问句子、公式或图，以及同轮的其他概念，沿用 4.7 节的状态规则。
+  页面上，`known` 的几项合成一行“已经会：A、B、C”，各自的 `note` 收在可展开的一栏里；其余状态一条一行，带位置和说明。
 - **可以为空的字段。** `section`（这一点所在的节标题）、`progress.step`、`progress.steps_total` 可以是 `null`。`progress.next` 可以指回当前这一点（基础还没讲完），也可以是 `null`（主线讲完了）；导读的 `next` 同样可以是 `null`。
 - **`quote`。** `where.quote` 只在读者选中原文提问时填写；要在原文里标出这句话时，把同一段文字放进对应 `highlights` 项的 `quote`。
 - **导读**（`type` 为 `overview`）的字段：`title`；`question`（`text`、`where`）；`model`（`summary`，以及 `items` 数组，每项 `label`、`text`、`where`）；`conclusions`（`text`、`where`）；`foundations`（每项 `name`、`note`）；`previously`（在其他论文里补过的基础，每项 `name`、`paper`、`status`，没有时为空数组）；`route`（`steps` 数组，每项 `step`、`name`、`range`，以及可选的 `skim`）；`next`（`text`、`where`）；`highlights`。

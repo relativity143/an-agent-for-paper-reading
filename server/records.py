@@ -199,7 +199,36 @@ def _source(explanation):
     raise ValueError("讲解缺少有效的 HTML 或 PDF 位置。")
 
 
-def mark_displayed(current, explanation, now):
+def asked_known_concept(question, reported_name, explanation, current):
+    """Identify a taught question target using whole concept names only."""
+    concepts = explanation["concepts"]
+    if not concepts:
+        return None
+    taught = [item["name"].strip().casefold() for item in concepts]
+    # A button or a direct definition request names the target itself. Preserve
+    # it if the model teaches it out of order, and never substitute another term.
+    direct = re.fullmatch(r"(?:讲一下\s*[:：]|什么是)\s*([^？?。！!，,\n]+?)[？?。！!]*", question.strip())
+    if direct:
+        target = direct[1].strip()
+        for left, right in (("“", "”"), ("「", "」"), ("‘", "’"), ('"', '"')):
+            if target.startswith(left) and target.endswith(right):
+                target = target[1:-1].strip()
+                break
+        name = target.casefold()
+        if name not in taught:
+            return None
+    else:
+        # For free-form questions the model identifies the subject, separately
+        # from the terms it merely used. An inconsistent hint has no effect.
+        name = taught[0]
+        if not isinstance(reported_name, str) or reported_name.strip().casefold() != name:
+            return None
+    if any(item["status"] == "known" and item["name"].casefold() == name for item in current["concepts"]):
+        return name
+    return None
+
+
+def mark_displayed(current, explanation, now, *, asked_concept=None):
     """Record only concepts actually taught in a displayed point/deep segment."""
     current = validate_record(current)
     _timestamp(now)
@@ -213,7 +242,10 @@ def mark_displayed(current, explanation, now):
         if key not in result:
             result[key] = _new(name, "explained", now, source=source)
         else:
-            _update(result[key], {"explained_in": source[0], "where": source[1]}, now)
+            fields = {"explained_in": source[0], "where": source[1]}
+            if key == asked_concept and result[key]["status"] == "known":
+                fields["status"] = "explained"
+            _update(result[key], fields, now)
     return _finish(current, list(result.values()))
 
 

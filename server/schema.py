@@ -72,7 +72,7 @@ def _next_point():
     return result
 
 
-def explanation_schema(kind: str, *, pdf_pages: int | None = None) -> dict:
+def explanation_schema(kind: str, *, pdf_pages: int | None = None, question_focus: bool = False) -> dict:
     """Return the model-output JSON schema for ``overview`` or ``point``.
 
     For PDF point generation, pass the number of physical pages. Validation
@@ -118,6 +118,11 @@ def explanation_schema(kind: str, *, pdf_pages: int | None = None) -> dict:
             }),
             "highlights": _array(_location(label=True)),
         })
+        if question_focus:
+            # Strict-output providers require every property. The service consumes
+            # this nullable hint before validating the public explanation.
+            result["properties"]["asked_concept"] = _text(nullable=True)
+            result["required"].append("asked_concept")
     elif kind == "overview":
         next_location = _located_text()
         next_location["type"] = ["object", "null"]

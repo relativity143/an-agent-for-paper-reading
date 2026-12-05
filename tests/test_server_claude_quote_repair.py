@@ -170,7 +170,8 @@ class ClaudeQuoteRepairTests(TestCase):
                 self.assertEqual(result["intro"], first_answer["intro"])
                 self.assertEqual(self.generate.call_count, 2)
                 initial, retry = (call.args for call in self.generate.call_args_list)
-                self.assertEqual(initial[1], service.explanation_schema("point", pdf_pages=len(PAGES)))
+                self.assertEqual(initial[1], service.explanation_schema("point", pdf_pages=len(PAGES),
+                                                                        question_focus=True))
                 self.assertEqual(retry[1]["required"], ["repairs"])
                 self.assertIn(THIRD, initial[0])
                 self.assertNotIn(THIRD, retry[0])
