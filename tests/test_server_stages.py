@@ -6,6 +6,7 @@ import unittest
 
 from server import stages
 from server.schema import ValidationError
+from m5_fixtures import BASIS_DEFINITION, BASIS_TEACHING
 
 
 def location(identifier="S1.p1", page=None):
@@ -26,7 +27,7 @@ def deep(section=1):
             "title": part["title"], "range": part["range"],
             "where": location(f"S{section}.p1"), "assumes": [],
             "foundations": [{"name": "基矢", "taught": True, "use": "表示态。",
-                             "itself": "可以展开任意态的一组向量。", "explained_at": None}],
+                             "definition": BASIS_DEFINITION, "itself": BASIS_TEACHING, "explained_at": None}],
             "picture": "先交代结果及条件。", "body": "符号定义与完整推导。",
             "simplified_before": [],
             "evidence": ([{"claim": "结论", "support": "测量", "strength": "有限支持",
@@ -97,7 +98,8 @@ class StageContractTests(unittest.TestCase):
                 "off_route": [covered(p) for p in points if p["progress"]["step"] is None],
                 "remaining": [deepcopy(item) for item in self.route if item["step"] not in used],
                 "note": None if points else "第一部分没有逐点讲解。",
-                "glossary": [{"term": "基矢", "meaning": "展开本文中的态。", "first_seen": "S1.p1"}],
+                "glossary": [{"term": "基矢", "definition": BASIS_DEFINITION,
+                              "meaning": "展开本文中的态。", "first_seen": "S1.p1"}],
                 "next": "哪条不清楚可以直接问；也可以自主开始完整讲解。"}
 
     def test_strict_schemas_are_fresh_and_have_no_service_owned_fields(self):
@@ -141,9 +143,11 @@ class StageContractTests(unittest.TestCase):
         first, second = point(), point("观测量", 2, "S2.p1", ("新概念",))
         value = self.recap([second, first])
         value["glossary"].extend([
-            {"term": " 新概念 ", "meaning": "本文使用的量。", "first_seen": "S2.p1",
+            {"term": " 新概念 ", "definition": "计数率是每单位时间记录的事件数。",
+             "meaning": "本文使用的量。", "first_seen": "S2.p1",
              "status": "known", "explained_at": "invented"},
-            {"term": "只在导读提到的基础", "meaning": "必要基础。", "first_seen": "S1"},
+            {"term": "只在导读提到的基础", "definition": "位移是连接初位置与末位置的有向线段。",
+             "meaning": "必要基础。", "first_seen": "S1"},
         ])
         value["glossary"][0].update(status={"model": "wrong"}, explained_at=900)
         original = deepcopy(value)
@@ -175,6 +179,25 @@ class StageContractTests(unittest.TestCase):
         self.invalid({**value, "off_route": [covered(point())]})
         self.invalid({**value, "remaining": []}, "remaining")
         self.invalid(value, history=[])
+
+    def test_new_glossary_requires_both_definition_and_paper_meaning(self):
+        value = self.recap()
+        for field in ("definition", "meaning"):
+            changed = deepcopy(value)
+            del changed["glossary"][0][field]
+            self.invalid(changed, field)
+            changed["glossary"][0][field] = "   "
+            self.invalid(changed, field)
+        self.assertEqual(self.check(value)["glossary"][0]["definition"], BASIS_DEFINITION)
+
+    def test_recap_keeps_the_point_but_excludes_its_brief_foundation_even_if_previously_known(self):
+        self.concept("浅讲", "known")
+        actual = point(concepts=("旧讲解", "深入", "浅讲"))
+        actual["concepts"][1]["brief"] = False
+        actual["concepts"][2]["brief"] = True
+        value = self.recap([actual])
+        result = self.check(value)
+        self.assertEqual(result["steps"][0]["covered"][0]["foundations"], ["旧讲解", "深入"])
 
     def test_recap_rejects_invented_points_locations_foundations_and_step_names(self):
         base = self.recap([point(), point("结果", 2, "S2.p1")])
@@ -308,7 +331,7 @@ class StageContractTests(unittest.TestCase):
     def test_deep_reuse_requires_known_or_explained_and_matching_nonnull_record_location(self):
         self.history.append(outline())
         value = deep()
-        value["foundations"][0].update(taught=False, itself=None, explained_at="S1.p1")
+        value["foundations"][0].update(taught=False, definition=None, itself=None, explained_at="S1.p1")
         self.invalid(value)
         for status in ("known", "explained"):
             self.record["concepts"] = []
@@ -322,8 +345,31 @@ class StageContractTests(unittest.TestCase):
         self.record["concepts"][0]["where"] = "S1.p2"
         self.invalid(value)
         self.record["concepts"][0]["where"] = "S1.p1"
+        value["foundations"][0]["definition"] = BASIS_DEFINITION
+        self.invalid(value, "definition")
+        value["foundations"][0]["definition"] = None
         value["foundations"][0]["itself"] = "不能同时直接沿用和补讲"
         self.invalid(value)
+
+    def test_deep_requires_a_definition_and_assigns_depth_independently_of_model_flags(self):
+        self.history.append(outline())
+        value = deep()
+        item = value["foundations"][0]
+        del item["definition"]
+        self.invalid(value, "definition")
+        for missing in (None, "", "   "):
+            item["definition"] = missing
+            self.invalid(value, "definition")
+        item["definition"] = BASIS_DEFINITION
+        self.assertNotIn("brief", stages.schema("deep")["properties"]["foundations"]["items"]["properties"])
+        item["brief"] = True
+        self.assertIs(self.check(value)["foundations"][0]["brief"], False)
+        item.update(brief=False, itself="背景知识，外部来源未核验。可以把基矢想成平面上的两个方向。")
+        self.assertIs(self.check(value)["foundations"][0]["brief"], True)
+        self.assertIs(item["brief"], False)
+        self.concept(status="known")
+        item.update(taught=False, definition=None, itself=None, explained_at="S1.p1")
+        self.assertNotIn("brief", self.check(value)["foundations"][0])
 
     def test_deep_assumes_match_record_and_unsure_cannot_be_silently_assumed(self):
         self.history.append(outline())
@@ -365,6 +411,9 @@ class StageContractTests(unittest.TestCase):
         for index in range(300):
             self.concept(str(index))
         self.invalid(deep(), "capacity")
+        value = deep()
+        value["foundations"][0]["itself"] = "只是提到，没有展开。"
+        self.assertIs(self.check(value)["foundations"][0]["brief"], True)
 
     def test_position_and_next_are_citation_only_without_mutating_input(self):
         for kind in ("position", "next_reading"):
@@ -442,9 +491,11 @@ class StageContractTests(unittest.TestCase):
                     "reading_context": "本轮起点", "concept_record": self.record,
                     "history": [self.overview], "paper_text": "原文数据", "source_url": None,
                     "references": self.references, "pdf_pages": None, "valid_ids": sorted(self.ids)}
-        required = {"recap": ["第一部分没有逐点讲解", "10–20", "不凑数", "first_seen", "同词异义"],
+        required = {"recap": ["第一部分没有逐点讲解", "10–20", "不凑数", "first_seen", "同词异义",
+                             "definition", "meaning", "brief=true", "一到两句", "成立条件"],
                     "deep_outline": ["3–8", "结论、证据与边界", "收敛", "误差"],
-                    "deep": ["taught=true", "taught=false", "近似", "适用条件", "evidence", "换一种讲法"],
+                    "deep": ["taught=true", "taught=false", "近似", "适用条件", "evidence", "换一种讲法",
+                             "definition=null", "直观图像", "各符号的意思", "适用范围", "数量级"],
                     "position": ["0–5", "said_by", "authors", "citation"],
                     "next_reading": ["0–3", "ref=null", "missing", "citation"]}
         for kind in stages.TYPES:

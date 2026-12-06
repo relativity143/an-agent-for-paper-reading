@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from server.records import apply_feedback, empty_record, mark_displayed
 from server.stage_receipts import glossary_markdown, log_entry
+from m5_fixtures import BASIS_DEFINITION, BASIS_TEACHING
 
 
 OLD = "2026-11-15T08:30:00Z"
@@ -29,9 +30,10 @@ def deep(*taught, used=()):
     return {"id": "deep-2", "paper": PAPER, "type": "deep", "section": 2,
             "sections_total": 3, "title": "Derivation", "range": "S2–S3",
             "where": {"ids": ["S2.p1", "S2.p2"], "page": None, "quote": None},
-            "foundations": [dict(name=name, taught=True, itself="Definition", explained_at=None)
+            "foundations": [dict(name=name, taught=True, brief=False, definition=BASIS_DEFINITION,
+                                 itself=BASIS_TEACHING, explained_at=None)
                             for name in taught] +
-                           [dict(name=name, taught=False, itself=None, explained_at="S1.p1")
+                           [dict(name=name, taught=False, definition=None, itself=None, explained_at="S1.p1")
                             for name in used],
             "assumes": [{"concept": "Only assumed", "status": "new"}],
             "unexpanded": ["Only mentioned"]}
@@ -55,7 +57,7 @@ def recap():
             "off_route": [{"point": "Question", "foundations": ["Extra"]}],
             "next": "Read the complete explanation when ready.",
             "glossary": [
-                {"term": name, "meaning": "Its meaning and role", "first_seen": "S1.p1",
+                {"term": name, "definition": BASIS_DEFINITION, "meaning": "Its meaning and role", "first_seen": "S1.p1",
                  "explained_at": None if status == "untaught" else "S2.p1", "status": status}
                 for name, status in [("Known", "known"), ("Taught", "explained"),
                                      ("Uncertain", "unsure"), ("Future", "untaught")]]}
@@ -97,6 +99,24 @@ class DeepRecordTests(unittest.TestCase):
                              ("deep-2", "S2.p1", NOW))
         self.assertEqual(by_name(result)["Used"], by_name(current)["Used"])
         self.assertEqual(current, before)
+
+    def test_brief_deep_foundations_preserve_status_and_stay_out_of_the_log(self):
+        current = record(concept("Known", "known"), concept("Previously taught"), concept("Uncertain", "unsure"))
+        value = deep("Known", "Previously taught", "Uncertain", "New")
+        for item in value["foundations"]:
+            item.update(brief=True, itself="只简单提到。")
+        self.assertEqual(mark_displayed(current, value, NOW), current)
+        self.assertEqual(log_entry(value)["explained"], [])
+
+    def test_legacy_pending_deep_keeps_original_display_and_log_behavior(self):
+        value = deep("Old")
+        item = value["foundations"][0]
+        del item["brief"], item["definition"]
+        item["itself"] = "Old short explanation."
+        before = deepcopy(value)
+        self.assertEqual(by_name(mark_displayed(empty_record(), value, NOW))["Old"]["status"], "explained")
+        self.assertEqual(log_entry(value)["explained"], ["Old"])
+        self.assertEqual(value, before)
 
     def test_pdf_uses_real_page_label_for_taught_concepts(self):
         value = deep("Taught")
@@ -164,18 +184,28 @@ class GlossaryTests(unittest.TestCase):
         self.assertIn("# 术语表：Synthetic paper（2601.00001v1）", text)
         self.assertIn("生成于 2026-11-16。", text)
         self.assertIn("以本篇概念记录为准", text)
-        self.assertIn("| 术语或符号 | 本文中的意思 | 首次出现 | 讲过的位置 | 状态 |", text)
+        self.assertIn("| 术语或符号 | 定义 | 本文中的意思 | 首次出现 | 讲过的位置 | 状态 |", text)
         for status in ("确认懂了", "讲过", "仍不确定", "未讲"):
             self.assertIn(" | " + status + " |", text)
+        self.assertIn(f"| Future | {BASIS_DEFINITION} | Its meaning and role | S1.p1 | — | 未讲 |", text)
+
+    def test_legacy_snapshot_keeps_its_original_columns(self):
+        value = recap()
+        for item in value["glossary"]:
+            del item["definition"]
+        text = glossary_markdown(value)
+        self.assertIn("| 术语或符号 | 本文中的意思 | 首次出现 | 讲过的位置 | 状态 |", text)
         self.assertIn("| Future | Its meaning and role | S1.p1 | — | 未讲 |", text)
 
     def test_cells_escape_pipes_newlines_and_raw_html_preserving_math(self):
         value = recap()
-        value["glossary"] = [{"term": r"$|x\rangle$", "meaning": "one|two\nnext\r\nlast<script>",
+        value["glossary"] = [{"term": r"$|x\rangle$", "definition": "vector | basis\n<state>",
+                              "meaning": "one|two\nnext\r\nlast<script>",
                               "first_seen": "PDF 第 2 页", "explained_at": None, "status": "untaught"}]
         text = glossary_markdown(value)
         row = text.splitlines()[-1]
-        self.assertEqual(row.count("|"), 6)
+        self.assertEqual(row.count("|"), 7)
+        self.assertIn("vector &#124; basis<br>&lt;state&gt;", row)
         self.assertIn(r"$&#124;x\rangle$", row)
         self.assertIn("one&#124;two<br>next<br>last&lt;script&gt;", row)
         self.assertTrue(text.endswith("\n"))

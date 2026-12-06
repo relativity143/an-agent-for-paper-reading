@@ -99,6 +99,28 @@ class ExplanationSchemaTests(unittest.TestCase):
         del self.point["concepts"][0]["itself"]
         self.invalid(self.point, "itself")
 
+    def test_only_generated_points_require_a_definition(self):
+        item_schema = explanation_schema("point")["properties"]["concepts"]["items"]
+        self.assertIn("definition", item_schema["required"])
+        self.assertNotIn("brief", item_schema["properties"])
+        self.point["concepts"][0].pop("definition", None)
+        self.assertEqual(validate_explanation(self.point), self.point)
+        self.invalid(self.point, "concepts[0].definition", generated=True)
+        for bad in (None, "", "   "):
+            with self.subTest(definition=bad):
+                self.point["concepts"][0]["definition"] = bad
+                self.invalid(self.point, "concepts[0].definition", generated=True)
+
+    def test_public_depth_is_preserved_and_model_depth_is_overridden(self):
+        concept = self.point["concepts"][0]
+        concept.update(definition="模型参数是可以取不同值、用来确定一个模型的量。", itself="只举了一个比喻。", brief=False)
+        self.assertEqual(validate_explanation(self.point), self.point)
+        result = validate_explanation(self.point, generated=True)
+        self.assertIs(result["concepts"][0]["brief"], True)
+        self.assertIs(concept["brief"], False)
+        concept["brief"] = 0
+        self.invalid(self.point, "concepts[0].brief")
+
     def test_current_point_can_continue_while_foundations_unfinished(self):
         self.point["progress"]["next"] = {
             "point": self.point["point"], "where": copy.deepcopy(self.point["where"]),

@@ -13,6 +13,15 @@ from server.service import Application, core, outline_steps
 
 PAPER = "2601.00001v1"
 LOCATION = {"ids": ["S1.p1"], "page": None, "quote": None}
+POINT_DEFINITION = r"弛豫时间 $\tau$ 是系统的小偏离在指数衰减过程中降至初值的 $1/e$ 所需的时间，单位是秒。"
+POINT_TEACHING = (
+    "设想把温度略高于环境的一杯水放在室内。水和环境之间温差越大，单位时间内流出的热量就越多，因此温差起初缩小得快，随后逐渐放慢。"
+    "令温差为 $x$、时间为 $t$、弛豫时间为 $\\tau$，它们满足 $dx/dt=-x/\\tau$。负号表示温差的变化总是指向平衡。"
+    "这个关系要求环境温度稳定、水内温度近似均匀，而且传热速率在这段温差范围内与温差成正比。"
+    "例如初始温差为十摄氏度，弛豫时间为一分钟。经过一分钟，温差约为三点七摄氏度，再过一分钟，温差约为一点四摄氏度。"
+    "每次经过相同的弛豫时间，温差都会缩小到该段起点的同一比例。用温度计在三个等间隔时刻记录温差，即可检验相邻读数的比值是否近似相同。"
+    "如果把水杯中途移到更冷的房间，原来的环境温度就不再是平衡参照，这时应重新计算温差，再检验同一个衰减规律。"
+)
 
 
 def reading_request(request=None, *, app, paper=PAPER):
@@ -32,8 +41,8 @@ def overview():
 def point(name="Necessary foundation", next_id="S1.p1"):
     return {"type": "point", "point": "Current point", "where": LOCATION, "intro": "Why this matters",
             "assumes": [{"concept": "Only assumed", "status": "new", "explained_at": None, "note": "Not yet taught"}],
-            "concepts": [{"name": name, "in_this_paper": "Used here", "in_this_paper_where": ["S1.p1"],
-                          "itself": "Picture then result", "sources": []}], "together": "How it fits",
+            "concepts": [{"name": name, "definition": POINT_DEFINITION, "in_this_paper": "Used here",
+                          "in_this_paper_where": ["S1.p1"], "itself": POINT_TEACHING, "sources": []}], "together": "How it fits",
             "back_to_text": "Basic knowledge remains; defer the derivation.", "unexpanded": ["Not taught"],
             "progress": {"step": 1, "steps_total": 3, "text": "Still explaining necessary basics",
                          "next": {"point": "Remaining basics", "where": {**LOCATION, "ids": [next_id]}}}, "highlights": []}
@@ -106,6 +115,7 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse((self.home / "profile.json").exists())
         _, kind, explained = self.run_turn()
         self.assertEqual(kind, "result")
+        self.assertIs(explained["concepts"][0]["brief"], False)
         self.app.acknowledge(PAPER, explained["id"])
         self.app.acknowledge(PAPER, explained["id"])
         self.assertEqual(len(self.store.log_show(PAPER, last=0)), 2)
@@ -155,6 +165,48 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(len(self.app.history(PAPER)), 1)
         self.assertEqual(len(self.store.log_show(PAPER, last=0)), 1)
         self.assertIn("未保存", error)
+
+    def test_missing_definition_gets_one_structural_repair(self):
+        self.display_overview()
+        missing = point()
+        del missing["concepts"][0]["definition"]
+        self.backend.responses = [missing, point()]
+        _, kind, result = self.run_turn()
+        self.assertEqual(kind, "result", result)
+        self.assertEqual(len(self.backend.prompts), 3)
+        self.assertIn("concepts[0].definition", self.backend.prompts[-1])
+        self.assertEqual(result["concepts"][0]["definition"], POINT_DEFINITION)
+
+    def test_short_teaching_is_returned_and_logged_without_explained_credit(self):
+        self.display_overview()
+        short = point()
+        short["concepts"][0].update(itself="背景知识，外部来源未核验。热水像一个缓慢放松的弹簧。", brief=False)
+        self.backend.responses = [short]
+        _, kind, result = self.run_turn()
+        self.assertEqual(kind, "result", result)
+        self.assertIs(result["concepts"][0]["brief"], True)
+        self.assertEqual(len(self.backend.prompts), 2)
+        self.app.acknowledge(PAPER, result["id"])
+        self.assertEqual(self.app.history(PAPER)[-1], result)
+        self.assertEqual(self.app.record(PAPER), {"version": 0, "concepts": []})
+        self.assertEqual(self.store.log_show(PAPER)[-1]["explained"], [])
+
+    def test_reopened_history_keeps_legacy_point_and_record(self):
+        self.display_overview()
+        _, _, result = self.run_turn()
+        self.app.acknowledge(PAPER, result["id"])
+        path = self.path / "agent-state.json"
+        state = core.read_json(path)
+        legacy = state["explanations"][-1]
+        legacy["concepts"][0].pop("definition")
+        legacy["concepts"][0].pop("brief")
+        core.write_json(path, state)
+        before = path.read_bytes()
+        reopened = Application(self.store, FakeBackend())
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.history(PAPER)[-1], legacy)
+        self.assertEqual(reopened.record(PAPER), state["concept_record"])
+        self.assertEqual(path.read_bytes(), before)
 
     def test_point_repairs_malformed_json_once_without_echoing_model_text(self):
         self.display_overview()

@@ -6,6 +6,15 @@ from test_server_service import LOCATION
 MODES = ("recap", "deep", "position", "next_reading")
 REFERENCE = {"id": "bib.bib3", "label": "[3]", "text": "Synthetic foundation used by the authors.",
              "links": ["https://example.org/synthetic-foundation"]}
+BASIS_DEFINITION = "在给定向量空间里，基矢是一组线性无关且能张成整个空间的向量中的一个。"
+BASIS_TEACHING = (
+    "可以从平面上的位移看出为什么要选基矢。选互相垂直的东、北两个单位向量，将一支箭的首尾分别投影到两条轴上，"
+    "沿每个方向要走多远就成为这支箭的两个分量。用符号表示，位移等于东向分量乘东向基矢，再加上北向分量乘北向基矢。"
+    "基矢只给出方向，两个分量携带长度单位。例如向东走三米再向北走四米，总位移长度为五米，换一组旋转过的轴，"
+    "这两个数通常会变，位移这支箭和它的长度却保持不变。唯一分解需要两根箭线性无关，若都朝东，无论怎样组合也到不了北方。"
+    "用内积直接求分量还要求选用归一化的正交基。在斜交基上仍能唯一分解，但投影会混入另一个方向的贡献，"
+    "必须联立求出系数。量子态也可以按同样的线性关系展开，只是系数可以是复数。"
+)
 
 
 def recap(*terms, covered=()):
@@ -19,13 +28,13 @@ def recap(*terms, covered=()):
                      "back": "The explained ingredient connects to the toy model."}
             entries.append(entry)
         for concept in item["concepts"]:
-            if concept["name"] not in entry["foundations"]:
+            if not concept.get("brief") and concept["name"] not in entry["foundations"]:
                 entry["foundations"].append(concept["name"])
     return {"type": "recap", "steps": ([{"step": 1, "name": "Step 1", "covered": entries}] if covered else []),
         "off_route": [], "remaining": [{"step": n, "name": f"Step {n}", "range": "S1"}
                                          for n in range(2 if covered else 1, 4)],
         "note": None if covered else "尚未进行逐点讲解，导读提到的基础不算讲过。",
-        "glossary": [{"term": term, "meaning": f"{term} defines an ingredient of this model.",
+        "glossary": [{"term": term, "definition": BASIS_DEFINITION, "meaning": "用来展开模型中的态。",
                       "first_seen": "S1.p1", "explained_at": None, "status": "untaught"}
                      for term in (terms or ("Future symbol",))],
         "next": "有不清楚的地方可以问；也可以进入完整讲解。"}
@@ -40,7 +49,7 @@ def deep_outline():
 
 def foundation(name="Deep foundation", taught=True, explained_at=None):
     return {"name": name, "taught": taught, "use": "Needed to define the model precisely.",
-            "itself": "Definition, conditions and a worked implication." if taught else None,
+            "definition": BASIS_DEFINITION if taught else None, "itself": BASIS_TEACHING if taught else None,
             "explained_at": explained_at}
 
 

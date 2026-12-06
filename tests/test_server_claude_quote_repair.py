@@ -80,6 +80,7 @@ class ClaudeQuoteRepairTests(TestCase):
         self.assertFalse(correction_fields["additionalProperties"])
         self.assertNotIn(THIRD, prompt)
         expected = point()
+        expected["concepts"][0]["brief"] = False
         expected["highlights"].append({"ids": [], "page": 1, "quote": SOURCE, "label": "Setup"})
         self.assertEqual({k: v for k, v in result.items() if k not in {"asked", "id", "paper"}}, expected)
         self.assertEqual(result["asked"]["question"], ASK["question"])

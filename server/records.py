@@ -9,6 +9,16 @@ from datetime import datetime, timezone
 import re
 
 
+MIN_TEACHING_CHARS = 220
+_SOURCE_NOTE = re.compile(
+    r"^\s*[（(【＊*]*\s*(?:(?:这是|以下是)?背景(?:知识|图像|说明)\s*[，,：:]\s*)?"
+    r"(?:外部来源(?:尚|暂)?未(?:经)?核[验实]|未(?:经)?核[验实]外部来源)"
+    r"\s*[。.!！；;）)】＊*\s]+"
+)
+_MATH_PAIRS = {"$": "$", "$$": "$$", r"\(": r"\)", r"\[": r"\]"}
+# Consume escaped dollars and double backslashes as single tokens as well.
+_MATH_DELIMITER = re.compile(r"\\\\|\\\$|\\[()[\]]|\$\$?")
+
 _STATUSES = {"known", "explained", "unsure"}
 _ITEM_KEYS = {"name", "status", "explained_in", "where", "note", "updated"}
 _TIMESTAMP = re.compile(
@@ -152,7 +162,30 @@ def replace_record(current, items, now):
     return _finish(current, result)
 
 
-def _expanded(explanation):
+def teaching_length(text):
+    """Count Unicode letters and digits outside a leading source note and paired TeX math."""
+    prose = _SOURCE_NOTE.sub("", text, count=1)
+    length = sum(char.isalnum() for char in prose)
+    closing = None
+    for token in _MATH_DELIMITER.finditer(prose):
+        delimiter = token.group()
+        if closing is None and delimiter in _MATH_PAIRS:
+            start = token.start()
+            closing = _MATH_PAIRS[delimiter]
+        elif delimiter == closing:
+            length -= sum(char.isalnum() for char in prose[start:token.end()])
+            closing = None
+    return length
+
+
+def is_brief(concept):
+    """Only newly generated teaching is assessed; old cards retain their saved semantics."""
+    return (not (concept.get("definition") or "").strip()
+            or teaching_length(concept.get("itself") or "") < MIN_TEACHING_CHARS)
+
+
+def taught_names(explanation):
+    """Names that count for receipts and teaching evidence, including legacy cards."""
     kind = explanation.get("type")
     if kind not in {"point", "deep"}:
         return []
@@ -170,6 +203,8 @@ def _expanded(explanation):
             if not concept["taught"]:
                 continue
         name = _name(concept.get("name"))
+        if concept.get("brief") is True:
+            continue
         if name.casefold() not in seen:
             names.append(name)
             seen.add(name.casefold())
@@ -204,7 +239,7 @@ def asked_known_concept(question, reported_name, explanation, current):
     concepts = explanation["concepts"]
     if not concepts:
         return None
-    taught = [item["name"].strip().casefold() for item in concepts]
+    taught = {name.casefold() for name in taught_names(explanation)}
     # A button or a direct definition request names the target itself. Preserve
     # it if the model teaches it out of order, and never substitute another term.
     direct = re.fullmatch(r"(?:讲一下\s*[:：]|什么是)\s*([^？?。！!，,\n]+?)[？?。！!]*", question.strip())
@@ -215,14 +250,14 @@ def asked_known_concept(question, reported_name, explanation, current):
                 target = target[1:-1].strip()
                 break
         name = target.casefold()
-        if name not in taught:
-            return None
     else:
         # For free-form questions the model identifies the subject, separately
         # from the terms it merely used. An inconsistent hint has no effect.
-        name = taught[0]
+        name = concepts[0]["name"].strip().casefold()
         if not isinstance(reported_name, str) or reported_name.strip().casefold() != name:
             return None
+    if name not in taught:
+        return None
     if any(item["status"] == "known" and item["name"].casefold() == name for item in current["concepts"]):
         return name
     return None
@@ -232,7 +267,7 @@ def mark_displayed(current, explanation, now, *, asked_concept=None):
     """Record only concepts actually taught in a displayed point/deep segment."""
     current = validate_record(current)
     _timestamp(now)
-    names = _expanded(explanation)
+    names = taught_names(explanation)
     if not names:
         return current
     source = _source(explanation)
@@ -280,7 +315,7 @@ def apply_feedback(current, explanation, body, now):
     _timestamp(now)
     if explanation.get("id") != body["explanation"]:
         raise ValueError("反馈的讲解编号不匹配。")
-    expanded = _expanded(explanation)
+    expanded = taught_names(explanation)
     expanded_keys = {name.casefold() for name in expanded}
     names = expanded if body["kind"] == "unclear" else [body["concept"]]
     status = "known" if body["kind"] == "known" else "unsure"

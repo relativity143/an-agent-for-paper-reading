@@ -9,6 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from test_server_service import POINT_DEFINITION, POINT_TEACHING
 from server.backends import report_progress
 from server.http import create_server
 from server.service import Application, core
@@ -38,8 +39,8 @@ def point(concept):
         "intro": "Understand the model's ingredients before using its formula.",
         "assumes": [{"concept": "Only assumed", "status": "new", "explained_at": None,
                      "note": "Still needs explanation"}],
-        "concepts": [{"name": concept, "in_this_paper": "An ingredient of the toy model",
-                      "in_this_paper_where": ["S1.p1"], "itself": "A simple picture and its consequence",
+        "concepts": [{"name": concept, "definition": POINT_DEFINITION, "in_this_paper": "An ingredient of the toy model",
+                      "in_this_paper_where": ["S1.p1"], "itself": POINT_TEACHING,
                       "sources": []}],
         "together": "The ingredients define the toy model.",
         "back_to_text": "Necessary basics remain; defer the formula's derivation.",

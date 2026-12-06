@@ -9,6 +9,8 @@ from copy import deepcopy
 import re
 from urllib.parse import urlsplit
 
+from . import records
+
 
 class ValidationError(ValueError):
     """An explanation violates the frontend's structural contract."""
@@ -102,6 +104,7 @@ def explanation_schema(kind: str, *, pdf_pages: int | None = None, question_focu
             })),
             "concepts": _array(_object({
                 "name": _text(),
+                "definition": _text(),
                 "in_this_paper": _text(),
                 "in_this_paper_where": _array(concept_reference, minimum=1),
                 "itself": _text(),
@@ -170,6 +173,7 @@ def _check_shape(value, schema, path):
         "array": isinstance(value, list),
         "string": isinstance(value, str),
         "integer": type(value) is int,
+        "boolean": type(value) is bool,
         "null": value is None,
     }
     if not any(checks[kind] for kind in allowed):
@@ -262,7 +266,7 @@ def _check_references(value, path, valid_ids, pdf):
         _check_references(item, item_path, valid_ids, pdf)
 
 
-def validate_explanation(value, *, paper=None, valid_ids=None, pdf=False) -> dict:
+def validate_explanation(value, *, paper=None, valid_ids=None, pdf=False, generated=False) -> dict:
     """Check an explanation and return an independent copy without mutating it.
 
     ``id`` and ``paper`` may be present on service-owned completed objects; they
@@ -271,15 +275,27 @@ def validate_explanation(value, *, paper=None, valid_ids=None, pdf=False) -> dic
     must match. Pass ``valid_ids`` to reject references absent from cached HTML.
     In PDF mode each location uses an empty IDs list, a positive page and quote;
     concept reference strings use explicit page labels instead of HTML IDs.
-    The display-only assumes status ``new`` is accepted, never persisted here.
+    With ``generated=True``, point definitions are required and the service
+    computes each concept's brief flag. Public/legacy objects are checked as
+    stored, without adding fields.
     """
     if not isinstance(value, dict):
         _fail("explanation", "expected object")
+    value = deepcopy(value)
     schema = explanation_schema(value.get("type"))
     # Provider strict mode requires every property to appear in required, with
     # null representing an omitted value. Accept legacy/frontend omissions too.
     if value.get("type") == "point":
         schema["required"].remove("section")
+        concept = schema["properties"]["concepts"]["items"]
+        if not generated:
+            concept["required"].remove("definition")
+            concept["properties"]["brief"] = {"type": "boolean"}
+        elif isinstance(value.get("concepts"), list):
+            # The model cannot choose the depth flag, even without strict output.
+            for item in value["concepts"]:
+                if isinstance(item, dict):
+                    item.pop("brief", None)
     else:
         schema["properties"]["route"]["required"].remove("skim")
     asked = _object({name: _text(nullable=True) for name in ("quote", "question", "where")})
@@ -297,4 +313,7 @@ def validate_explanation(value, *, paper=None, valid_ids=None, pdf=False) -> dic
         if (progress["step"] is not None and progress["steps_total"] is not None
                 and progress["step"] > progress["steps_total"]):
             _fail("explanation.progress.step", "must not exceed steps_total")
-    return deepcopy(value)
+        if generated:
+            for item in value["concepts"]:
+                item["brief"] = records.is_brief(item)
+    return value

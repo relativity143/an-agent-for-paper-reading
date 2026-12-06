@@ -43,6 +43,16 @@ class QuestionPromptTests(unittest.TestCase):
                          "known：直接使用，不再展开或铺垫"):
             self.assertNotIn(obsolete, button_instructions)
 
+    def test_question_and_mainline_both_require_definitions_and_substantive_teaching(self):
+        self.show(fixtures.overview(), "continue")
+        for request in ({"mode": "continue"}, {"mode": "ask", "question": "讲一下：弛豫时间"}):
+            with self.subTest(request=request):
+                _, prompt = self.show(fixtures.point("弛豫时间"), **request)
+                for phrase in ("definition", "一到两句", "单位和成立条件", "来源核验说明", "直观图像",
+                               "关键关系或公式", "每个符号的意思", "适用范围", "小例子或数量级",
+                               "放进 unexpanded", "progress.next 接着讲"):
+                    self.assertIn(phrase, prompt)
+
     def test_question_about_a_formula_can_use_an_unsure_term_without_reteaching_it(self):
         self.show(fixtures.overview(), "continue")
         self.app.update_record(fixtures.PAPER, {"version": 0, "concepts": [

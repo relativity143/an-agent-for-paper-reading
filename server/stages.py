@@ -6,6 +6,7 @@ Passing validation establishes provenance/shape, not scientific truth.
 """
 
 from copy import deepcopy
+from . import records
 from .paper_material import format_material
 import re
 
@@ -51,7 +52,7 @@ def schema(kind):
             })),
             "note": _text(nullable=True),
             "glossary": _array(_object({
-                "term": _text(), "meaning": _text(), "first_seen": _text(),
+                "term": _text(), "definition": _text(), "meaning": _text(), "first_seen": _text(),
                 "explained_at": _text(nullable=True),
                 "status": _enum(["known", "explained", "unsure", "untaught"]),
             })),
@@ -73,7 +74,7 @@ def schema(kind):
             })),
             "foundations": _array(_object({
                 "name": {**_text(), "maxLength": 80}, "taught": {"type": "boolean"},
-                "use": _text(), "itself": _text(nullable=True),
+                "definition": _text(nullable=True), "use": _text(), "itself": _text(nullable=True),
                 "explained_at": _text(nullable=True),
             })),
             "picture": _text(), "body": _text(), "simplified_before": _array(_text()),
@@ -282,9 +283,19 @@ def _recap(result, history, identifiers, pages):
                        and _location_matches(point["where"], entry["where"])]
             if not matches:
                 _fail("stage.covered", "point and location must match displayed point history in this route step")
-            names = {concept["name"].strip().casefold() for point in matches for concept in point["concepts"]}
-            if any(name.strip().casefold() not in names for name in entry["foundations"]):
-                _fail("stage.covered.foundations", "only foundations actually expanded at this displayed point")
+            # A model can repeat a shallow mention from an otherwise valid point.
+            # Remove only that credit, still rejecting terms absent from the matched history.
+            taught = {name.casefold() for point in matches for name in records.taught_names(point)}
+            brief = {item["name"].strip().casefold() for point in matches for item in point["concepts"]
+                     if item.get("brief") is True}
+            credited = []
+            for name in entry["foundations"]:
+                key = name.strip().casefold()
+                if key in taught:
+                    credited.append(name)
+                elif key not in brief:
+                    _fail("stage.covered.foundations", "only foundations actually expanded at this displayed point")
+            entry["foundations"] = credited
             key = _covered_key(step, entry["point"], entry["where"])
             if key in seen:
                 _fail("stage.covered", "duplicate point")
@@ -313,7 +324,8 @@ def _deep(result, history, indexed):
         if item["status"] != status or item["explained_at"] != where:
             _fail("stage.assumes", "status and explained_at must match the concept record")
     names = set()
-    for item in result["foundations"]:
+    recordable = set(indexed)
+    for index, item in enumerate(result["foundations"]):
         name = item["name"].strip()
         key = name.casefold()
         if key in names:
@@ -322,8 +334,15 @@ def _deep(result, history, indexed):
         item["name"] = name
         actual = indexed.get(key)
         if item["taught"]:
+            if item["definition"] is None:
+                _fail(f"stage.foundations[{index}].definition", "taught true requires a definition")
             if not item["itself"] or item["explained_at"] is not None:
                 _fail("stage.foundations", "taught true requires itself and null explained_at")
+            item["brief"] = records.is_brief(item)
+            if not item["brief"]:
+                recordable.add(key)
+        elif item["definition"] is not None:
+            _fail(f"stage.foundations[{index}].definition", "taught false requires null")
         elif (item["itself"] is not None or actual is None
               or actual["status"] not in {"known", "explained"}
               or actual["where"] is None or item["explained_at"] != actual["where"]):
@@ -335,7 +354,7 @@ def _deep(result, history, indexed):
         actual = indexed.get(name.strip().casefold())
         if actual and actual["status"] == "unsure":
             _fail("stage.unexpanded", "unsure foundations in use must be taught, not left unexpanded")
-    if len(set(indexed) | names) > 300:
+    if len(recordable) > 300:
         _fail("stage.foundations", "would exceed concept record capacity")
     if bool(result["evidence"]) != (section == len(outline["sections"])):
         _fail("stage.evidence", "required only for the final section; earlier sections must use []")
@@ -375,8 +394,8 @@ def _citations(result, references, indexed):
 def validate(value, *, kind, paper, valid_ids, pages, record, history, references):
     """Validate against supplied same-paper evidence and return a filled copy.
 
-    Backend-owned glossary status/location and verification levels overwrite
-    model values, including absent values. All other unknown fields are errors.
+    Backend-owned glossary status/location, depth flags and verification levels
+    override model claims. All other unknown fields are errors.
     ``pages=None`` means HTML; otherwise pages is the actual PDF page count.
     """
     if pages is not None and (type(pages) is not int or pages < 1):
@@ -387,6 +406,10 @@ def validate(value, *, kind, paper, valid_ids, pages, record, history, reference
     contract["properties"].update({"id": _text(), "paper": _text()})
     result = deepcopy(value)
     indexed = _record_index(record)
+    if kind == "deep" and isinstance(result.get("foundations"), list):
+        for item in result["foundations"]:
+            if isinstance(item, dict):
+                item.pop("brief", None)
     if kind == "recap" and isinstance(result.get("glossary"), list):
         for item in result["glossary"]:
             if isinstance(item, dict) and isinstance(item.get("term"), str):
@@ -430,16 +453,16 @@ concept_record 高于 reading_context：known 直接使用；explained 可以使
 """
 
 _INSTRUCTIONS = {
-    "recap": """生成第一部分回顾和本篇术语表。以最近导读 route.steps 为骨架，按主线顺序组织，不能按讲解时间罗列。steps 中只放 history 的 point，原样沿用 point 和 where；按 progress.step 归组，缺失时只能按原文范围唯一映射，其他放 off_route。每个实际讲过的点都应出现，重复讲解同一点可合并。foundations 只取该点 concepts 中实际展开的名字，同一基础可只写一次，不能把 assumes、unexpanded 或 overview.foundations 当成补讲证据。back 简述该点和基础怎样接回本文论证。remaining 必须列出所有尚无逐点讲解的主线步骤，name/range 与导读相同。
+    "recap": """生成第一部分回顾和本篇术语表。以最近导读 route.steps 为骨架，按主线顺序组织，不能按讲解时间罗列。steps 中只放 history 的 point，原样沿用 point 和 where；按 progress.step 归组，缺失时只能按原文范围唯一映射，其他放 off_route。每个实际讲过的点都应出现，重复讲解同一点可合并。foundations 只取该点 concepts 中实际展开的名字，排除 brief=true 的条目；旧讲解没有 brief 时沿用当时的概念列表。同一基础可只写一次，不能把 assumes、unexpanded 或 overview.foundations 当成补讲证据。back 简述该点和基础怎样接回本文论证。remaining 必须列出所有尚无逐点讲解的主线步骤，name/range 与导读相同。
 没有任何 point 时 steps=[]、off_route=[]，note 非空，明确“第一部分没有逐点讲解”；不要编造讲过的内容。概念记录单独存在也不证明讲过某一点。
-glossary 一般 10–20 条，不凑数：已讲词、完整讲解会用的词和符号。meaning 用第一部分的简化说法写它在本文指什么、起什么作用；符号写 LaTeX、单位、约定与归一化；同词异义要注明语境、分条。first_seen 是原文存在的 HTML ID 或页数内的“PDF 第 N 页”；未核实的用途注明，不造位置。status/explained_at 由后端取记录覆盖，无记录用 untaught/null，不能猜掌握程度。不另设理解状态分组。next 允许读者直接指出不清楚的条目或自主进入完整讲解。
+glossary 一般 10–20 条，不凑数：已讲词、完整讲解会用的词和符号。definition 用一到两句、约 120 字以内说明它是什么；有符号时给出符号、单位和成立条件。定义不用比喻，不写本文用途或来源核验说明。meaning 另用第一部分的简化说法写它在本文指什么、起什么作用；符号用 LaTeX 写，注明本文的约定与归一化；同词异义要注明语境、分条。first_seen 是原文存在的 HTML ID 或页数内的“PDF 第 N 页”；未核实的用途注明，不造位置。status/explained_at 由后端取记录覆盖，无记录用 untaught/null，不能猜掌握程度。不另设理解状态分组。next 允许读者直接指出不清楚的条目或自主进入完整讲解。
 """,
     "deep_outline": """生成严格完整讲解目录，只返回 deep_outline，不提前讲正文。scope 交代论文核心、覆盖范围、不展开什么及原因。3–8 段，n 从 1 连续编号，每段 title/range 明确；最后标题严格为“结论、证据与边界”。已有目录后不再重排或生成。本轮不同于逐点简化讲解，要涵盖核心逻辑。
 理论论文围绕模型、推导、适用条件；实验论文围绕样品装置、测量原理、处理、误差和对照；数值论文围绕模型算法、收敛、有限尺寸和统计。不能把回顾或目录中提到的基础当作已经讲过。
 """,
     "deep": """只生成 history 中既定 deep_outline 的下一段。按已显示的 deep 段数推进；穿插的 ask/point 或其他卡片不算段数。section、sections_total、title、range 必须与不变目录完全一致。
 picture 先交代物理图像、结果及必要条件，body 再严谨走完推导或测量逻辑：符号定义、单位约定、近似及其适用条件都写明，省略的代数指出原文式号或附录，不再为读懂而简化。区分作者主张、论证强度和背景知识。每段大约一屏，simplified_before 指出第一部分哪些说法是简化版、这里补全了什么，允许为空。
-assumes 的 status/explained_at 必须等于概念记录，无记录为 new/null。foundations 列本段用到的基础，先 use 解释本段用途，再 itself 解释本身。taught=true 时 itself 非空、explained_at=null；taught=false 时 itself=null，必须是记录里 known/explained 且有真实 where 的概念，explained_at 严格等于该 where。unsure 的基础只要用到就必须 taught=true，不能作为默认掌握的前提或藏进 unexpanded；换一种讲法。已经 known 的一般直接使用，自己申报 known 而无位置的基础可放 assumes，不伪造讲过的位置。
+assumes 的 status/explained_at 必须等于概念记录，无记录为 new/null。foundations 的 use 写本段用途。taught=true 只用于本段真正讲深的基础，explained_at=null。definition 用一到两句、约 120 字以内说明它是什么；有符号时给出符号、单位和成立条件。定义不用比喻，不写本文用途或来源核验说明。itself 写清直观图像、关键关系或公式和各符号的意思、成立条件或适用范围，再给一个具体的小例子或数量级。没有展开到这个程度的基础列入 unexpanded，在 progress.text 指出接下来补哪一项。brief 由后端判定，不要输出。taught=false 时 definition=null、itself=null，必须是记录里 known/explained 且有真实 where 的概念，explained_at 严格等于该 where。unsure 的基础只要用到就必须 taught=true，不能作为默认掌握的前提或藏进 unexpanded；换一种讲法。已经 known 的一般直接使用，自己申报 known 而无位置的基础可放 assumes，不伪造讲过的位置。
 evidence 仅最后一段非空，逐条列 claim/support/strength/limits，连起每个主要结论与计算、测量、图示证据，说明支持强度、作者承认的局限和尚未验证之处；其他段 evidence=[]。unexpanded 列用到未展开的词。progress.text 说明当前第几段、共几段及后面内容，不自动判定理解。
 """,
     "position": """生成本篇在领域中的位置，items 0–5 条。只从 references 选本文直接依赖或对照的文献，不写完整文献史。role 为 foundation/predecessor/contrast，不必凑齐。ref 必须逐字等于某条参考文献 label，url 为该条 links 里的原始 HTTP(S) 链接或 null，不能借用另一条或改写链接。

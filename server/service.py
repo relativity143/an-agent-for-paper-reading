@@ -864,8 +864,8 @@ class Application:
             if old:
                 taught = old.get("concepts", []) if old["type"] != "deep" else [
                     item for item in old.get("foundations", []) if item["taught"]]
-                examples = [item for item in taught
-                            if item["name"].strip().casefold() == concept["name"].casefold()]
+                examples = [item for item in taught if not item.get("brief")
+                            and item["name"].strip().casefold() == concept["name"].casefold()]
                 if examples:
                     earlier.append({"name": concept["name"], "explanation": old["id"],
                                     "where": old.get("where"), "previous_teaching": examples})
@@ -914,6 +914,10 @@ unsure 只有在回答离不开时才重讲；结合读者 note 和 unsure_previ
 本次基础不够具体时先解释必要的基本术语与物理图像，不因旧阅读进度跳过基础，不直接开始公式推导。"""
             status_rules = """known：直接使用，不再展开或铺垫。explained：可接着使用，首次用到时带一句提醒，讲过仍不等于已懂。
 unsure：本轮用到时必须重新讲，并结合读者 note 和 unsure_previous_explanations 换一种图像、例子或分解方式，不照抄上次讲法；没用到时不强行插入。"""
+        if kind == "point":
+            template += """
+concepts 只收录这一轮真正深入讲解的概念。每条的 definition 用一到两句、约 120 字以内说明它是什么。有符号时给出符号、单位和成立条件。定义不用比喻，不写本文用途或来源核验说明。本文的用法写入 in_this_paper。
+itself 依次讲清直观图像、关键关系或公式、每个符号的意思、成立条件或适用范围，并用一个具体的小例子或数量级把关系讲透。本轮讲不透的必要基础放进 unexpanded，让 progress.next 接着讲它。"""
         if pdf and kind == "point":
             rules += ("\nPDF 的 concepts[].in_this_paper_where 是来源页数组。逐页核对原文，每项只写"
                       "“PDF 第 N 页”，N 取文件页序；跨页时每页单列一项。式号、段落名和具体内容"
@@ -1085,7 +1089,8 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                             references=data.get("references", []))
                         records.mark_displayed(record, result, core.now())
                     else:
-                        result = validate_explanation(value, paper=path.name, valid_ids=source_ids(data), pdf=pages is not None)
+                        result = validate_explanation(value, paper=path.name, valid_ids=source_ids(data),
+                                                      pdf=pages is not None, generated=True)
                         self._check_result(result, effective, state, data, pages, record=record)
                     repair = source.prepare_quote_repair(result) if pdf_point and not attempt else None
                     if repair is None:
@@ -1256,7 +1261,7 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
             point = value["type"] == "point"
             location = value.get("where", {})
             where = ",".join(location.get("ids", [])) or (f'PDF 第 {location["page"]} 页' if location.get("page") else None)
-            concepts = [concept["name"] for concept in value.get("concepts", [])] if point else []
+            concepts = records.taught_names(value) if point else []
             record = {"type": "sentence" if point else "overview", "where": where if point else None,
                       "explanation_id": identifier, "explained": concepts, "next": value.get("next"),
                       "unexpanded_terms": value.get("unexpanded", [])}

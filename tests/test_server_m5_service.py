@@ -91,6 +91,25 @@ class StageServiceTests(unittest.TestCase):
         self.assertEqual(self.app.record(PAPER)["version"], 0)
         self.assertEqual(self.material()["type"], "recap")
 
+    def test_missing_definition_gets_one_repair_in_recap_and_deep(self):
+        self.shown(fixtures.overview())
+        self.shown(deep_outline(), "deep")
+        for mode, field, valid in (("recap", "glossary", recap()), ("deep", "foundations", deep())):
+            with self.subTest(mode=mode):
+                missing = copy.deepcopy(valid)
+                del missing[field][0]["definition"]
+                self.backend.responses = [missing, valid]
+                before = len(self.backend.prompts)
+                kind, result = self.turn(mode=mode)
+                self.assertEqual(kind, "result", result)
+                self.assertEqual(len(self.backend.prompts) - before, 2)
+                self.assertIn(f"{field}[0].definition", self.backend.prompts[-1])
+                self.assertEqual(result[field][0]["definition"], valid[field][0]["definition"])
+                self.app.acknowledge(PAPER, result["id"])
+                if mode == "recap":
+                    markdown = (self.path / "glossary.md").read_text()
+                    self.assertIn(result[field][0]["definition"] + " | " + result[field][0]["meaning"], markdown)
+
     def test_recap_uses_displayed_points_and_record_without_private_legacy_data(self):
         self.shown(fixtures.overview())
         first = self.shown(fixtures.point("First taught"))

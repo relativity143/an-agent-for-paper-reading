@@ -9,6 +9,8 @@ context stays in explanation history instead of being promoted to a checked sour
 from html import escape
 from urllib.parse import urlparse
 
+from . import records
+
 
 _STATUS_LABELS = {
     "known": "确认懂了", "explained": "讲过", "unsure": "仍不确定", "untaught": "未讲",
@@ -37,12 +39,16 @@ def glossary_markdown(value, *, title=None, generated_at=None):
     snapshot = "状态是生成时的快照，以本篇概念记录为准。"
     if generated_at is not None:
         snapshot = "生成于 " + _cell(str(generated_at).split("T", 1)[0]) + "。" + snapshot
+    columns = [("term", "术语或符号"), ("meaning", "本文中的意思"),
+               ("first_seen", "首次出现"), ("explained_at", "讲过的位置")]
+    # Older pending recaps still render the five-column snapshot they generated.
+    if not value["glossary"] or any("definition" in item for item in value["glossary"]):
+        columns.insert(1, ("definition", "定义"))
+    headings = [label for _, label in columns] + ["状态"]
     lines = ["# 术语表：" + heading, "", snapshot, "",
-             "| 术语或符号 | 本文中的意思 | 首次出现 | 讲过的位置 | 状态 |",
-             "| --- | --- | --- | --- | --- |"]
+             "| " + " | ".join(headings) + " |", "| " + " | ".join(["---"] * len(headings)) + " |"]
     for item in value["glossary"]:
-        cells = [item["term"], item["meaning"], item["first_seen"],
-                 item["explained_at"], _STATUS_LABELS[item["status"]]]
+        cells = [item.get(key) for key, _ in columns] + [_STATUS_LABELS[item["status"]]]
         lines.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
     return "\n".join(lines) + "\n"
 
@@ -87,7 +93,7 @@ def log_entry(value):
     if kind == "deep":
         return dict(base, type="deep", where=value["range"], segment=value["section"],
                     quote=value["where"].get("quote") or "",
-                    explained=_unique(item["name"] for item in value["foundations"] if item["taught"] is True),
+                    explained=records.taught_names(value),
                     uses=_unique(item["name"] for item in value["foundations"] if item["taught"] is False),
                     unexpanded_terms=list(value["unexpanded"]))
     if kind in {"position", "next_reading"}:
