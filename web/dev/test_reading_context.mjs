@@ -356,13 +356,29 @@ try {
   assert.equal(saves.length, afterRecordEdit + 1, 'only the new self-assessment writes to the record');
   assert.equal(await next.isEnabled(), true);
 
+  // 自评“需要补”、后来在讲解下点了“这个我会”：重开后按“已经会”恢复，重新确认清单也不会改回 unsure。
+  record = { version: 30, concepts: [
+    { name: names[0], status: 'known', note: '本次基础自评：需要补' },
+    { name: names[1], status: 'explained', note: '本次基础自评：需要补' },
+    { name: names[2], status: 'unsure', note: '本次基础自评：不确定' },
+  ] };
+  const laterFeedback = saves.length;
+  await page.reload(); await edit.waitFor(); await waitIdle();
+  assert.equal(await input.isVisible(), false, 'later feedback still restores a complete assessment');
+  await edit.click(); assert.deepEqual(await selectedChoices(), ['known', 'basics', 'unsure']);
+  await save(); await edit.waitFor();
+  assert.equal(saves.length, laterFeedback, 're-confirming never writes the opening assessment over later feedback');
+  assert.deepEqual(record.concepts.map(c => c.status), ['known', 'explained', 'unsure']);
+  await page.locator('#question').fill('反馈之后再问'); await ask.click(); await page.locator('.card[data-id]').last().waitFor(); await waitIdle();
+  assert.ok(requests.at(-1).reading_context.includes('线性代数：已经会'), 'context follows the record after later feedback');
+
   await page.goto('https://reading.test/?paper=another-paper'); await input.waitFor(); await waitIdle();
   assert.equal(await page.locator('.prerequisite-item input:checked').count(), 0); assert.equal(await next.isDisabled(), true);
   await checkApiModelSettings(page);
   await page.goto('https://reading.test/?mock=1'); await page.locator('.card[data-id]').waitFor();
   assert.equal(await page.locator('#reading-context').isVisible(), false);
   assert.deepEqual(browserErrors, []);
-  console.log('PASS: prerequisite-first/cache, explicit and legacy assessment restore, partial assessment after a record edit, no implicit knowledge, preserved sources/unlisted records, old-record edit/clear, versioned save/409/failure, context/session/receipts/cancel, native SSE progress/reconnect, timeout detail, reopen/mobile/map/settings/API model choices/custom/legacy/library/static mock.');
+  console.log('PASS: prerequisite-first/cache, explicit and legacy assessment restore, later feedback over the opening assessment, partial assessment after a record edit, no implicit knowledge, preserved sources/unlisted records, old-record edit/clear, versioned save/409/failure, context/session/receipts/cancel, native SSE progress/reconnect, timeout detail, reopen/mobile/map/settings/API model choices/custom/legacy/library/static mock.');
 } finally { await browser.close(); console.log('本次临时测试浏览器已关闭。'); }
 
 async function checkApiModelSettings(page) {

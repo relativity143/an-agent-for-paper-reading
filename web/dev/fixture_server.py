@@ -85,6 +85,20 @@ def html_script(backend_error):
     return [overview, first, second, backend_error("固定样例：模拟一次模型失败。"), last]
 
 
+# 一段够深的“它本身”（约定 4.2 节：后端按字数判 brief）。样例 PDF 的“绕数”用它，显示后记作讲过；
+# 其余样例的“它本身”很短，后端判为 brief，页面标“只简单提到，不算讲过”。
+DEEP_ITSELF = (
+    "固定样例。直观图像：在平面上画一条闭合曲线，站在原点看它，沿着曲线走一圈，记下视线一共转了多少圈，"
+    "逆时针记正，顺时针记负，这个整数就是绕数。关键关系：把曲线上的点写成复数 $z$，"
+    "$W=\\frac{1}{2\\pi i}\\oint \\frac{\\mathrm{d}z}{z}$，其中 $z$ 是曲线上的点，积分沿曲线走一圈，"
+    "分母里的 $2\\pi i$ 把总转角换算成圈数。成立条件：曲线必须闭合，而且不能经过原点；"
+    "只要连续变形时不碰到原点，绕数就不会改变，所以它是一个拓扑量。具体例子：单位圆逆时针走一圈，"
+    "绕数是一；同一个圆走两圈，绕数是二；把圆整个平移到不含原点的地方，绕数变成零。"
+    "在一维能带里，把每个动量下的哈密顿量参数画成平面上的一个点，动量走过布里渊区一圈，"
+    "这个点也画出一条闭合曲线，它绕原点的圈数就是这条能带的绕数。"
+)
+
+
 def pdf_location(page):
     return {"ids": [], "page": page, "quote": PDF_PAGES[page - 1][:40]}
 
@@ -108,7 +122,9 @@ def pdf_script(backend_error):
         "intro": "样例文字：这一页给出绕数的说法。",
         "assumes": [{"concept": "绕数", "status": "new", "explained_at": None, "note": "这一轮补。"}],
         "concepts": [{"name": "绕数", "in_this_paper": "样例文字：第 2 页用它数闭合曲线绕原点的圈数。",
-                      "in_this_paper_where": ["PDF 第 2 页"], "itself": "样例文字，不是真实讲解。", "sources": []}],
+                      "definition": "闭合曲线 $\\gamma$ 的绕数 $W$ 是它绕某一点逆时针转过的净圈数，"
+                                    "$W=\\frac{1}{2\\pi i}\\oint_\\gamma \\frac{\\mathrm{d}z}{z}$，曲线不能经过该点。",
+                      "in_this_paper_where": ["PDF 第 2 页"], "itself": DEEP_ITSELF, "sources": []}],
         "together": "样例文字：只有一个概念，没有需要合起来说的。", "back_to_text": "对应第 2 页的那句话。", "unexpanded": [],
         "progress": {"step": 2, "steps_total": 3, "text": "样例到这里结束。", "next": None},
         "highlights": [dict(pdf_location(2), label="这一点")],
@@ -203,10 +219,10 @@ class ScriptedBackend:
                          "back": "固定样例：这一点怎样接回论文的论证。"}
                 (off if step is None else groups.setdefault(step, [])).append(entry)
             fallback = here(1) if pages else valid[0]
-            glossary = [{"term": c["name"], "meaning": f"固定样例：“{c['name']}”在本文里指什么、起什么作用。",
+            glossary = [{"term": c["name"], "definition": f"固定样例：“{c['name']}”是什么，一到两句的定义。", "meaning": f"固定样例：“{c['name']}”在本文里指什么、起什么作用。",
                          "first_seen": c.get("where") or fallback, "explained_at": None, "status": "untaught"}
                         for c in record[:12]]
-            glossary.append({"term": "固定样例术语", "meaning": "完整讲解会用到、第一部分没讲过的词。",
+            glossary.append({"term": "固定样例术语", "definition": "固定样例：这个词的定义。", "meaning": "完整讲解会用到、第一部分没讲过的词。",
                              "first_seen": fallback, "explained_at": None, "status": "untaught"})
             return {"type": "recap",
                     "steps": [{"step": item["step"], "name": item["name"], "covered": groups[item["step"]]}
@@ -234,11 +250,13 @@ class ScriptedBackend:
             else:
                 where = {"ids": [section["range"]], "page": None, "quote": None}
             foundations = [{"name": f"固定样例基础 {number}", "taught": True, "use": "固定样例：这一段拿它做什么。",
+                            "definition": f"固定样例：基础 {number} 的定义。",
                             "itself": "固定样例：它本身是什么，这里当场补讲。", "explained_at": None}]
             for concept in record:
                 # 第一部分讲过、读者没说不懂的，这一段直接用。
                 if concept["status"] in ("known", "explained") and concept.get("where"):
                     foundations.append({"name": concept["name"], "taught": False, "use": "固定样例：这一段直接用它。",
+                                        "definition": None,
                                         "itself": None, "explained_at": concept["where"]})
                     break
             last = number == total
@@ -331,6 +349,9 @@ class ScriptedBackend:
                     raise item
                 output = copy.deepcopy(item)
                 if output.get("type") == "point":
+                    # 讲解对象的概念要有定义（约定 4.2 节）；固定样例里没写的补一句。
+                    for concept in output.get("concepts", []):
+                        concept.setdefault("definition", f"固定样例：“{concept['name']}”是什么，一到两句的定义。")
                     self.last_point[paper] = copy.deepcopy(output)
                 return self.follow_record(output, material.get("concept_record"))
         raise RuntimeError("固定样例里没有这篇论文。")

@@ -258,17 +258,21 @@ export function createRecord({ api, paper, busy, onChange, jump }) {
     onChange();
   }
 
+  // 记录里这一条现在相当于哪个自评，没有就是 null（要读者重新选）。自评只是开头的起点，
+  // 之后讲解下面的反馈会改记录，以记录为准：自评“需要补／不确定”、后来点了“这个我会”的，算“已经会”；
+  // 后来只是讲过或仍不懂的，沿用当初的自评；自评“已经会”、后来改成讲过或不懂的，和自评矛盾，要重新选。
+  // 没有自评行的不从记录猜（旧记录把“需要补”和“不确定”都存为 unsure）。
+  function currentChoice(name) {
+    const row = (record?.concepts || []).find((c) => c.name.toLowerCase() === name.toLowerCase());
+    const markers = (row?.note || '').split(/\r?\n/).filter((line) => assessmentMarkers.has(line));
+    if (markers.length !== 1) return null;
+    const choice = assessmentMarkers.get(markers[0]);
+    if (choice === 'known') return row.status === 'known' ? 'known' : null;
+    return row.status === 'known' ? 'known' : choice;
+  }
+
   function restorePrerequisites(items) {
-    const records = new Map((record?.concepts || []).map((c) => [c.name.toLowerCase(), c]));
-    const choices = items.map(({ name }) => {
-      const row = records.get(name.toLowerCase());
-      if (!row?.note) return null;
-      // 旧记录把“需要补”和“不确定”都存为 unsure。只有自评行和当前状态一致才能恢复。
-      const markers = row.note.split(/\r?\n/).filter((line) => assessmentMarkers.has(line));
-      if (markers.length !== 1) return null;
-      const choice = assessmentMarkers.get(markers[0]);
-      return row.status === assessmentStatus(choice) ? choice : null;
-    });
+    const choices = items.map(({ name }) => currentChoice(name));
     if (choices.every(Boolean)) includePrerequisites(items);
     return choices;
   }
@@ -277,7 +281,10 @@ export function createRecord({ api, paper, busy, onChange, jump }) {
   async function applyPrerequisites(choices) {
     if (!supported()) throw new Error('概念记录暂时无法读取，请重新打开论文后再确认。');
     const rows = record.concepts.map((c) => ({ name: c.name, status: c.status, note: c.note || null }));
-    for (const { name, choice } of choices) {
+    // 和记录现在的状态一致的不写：重新确认清单不能把后来的“这个我会”或“讲过”改回开头的自评。
+    const changed = choices.filter(({ name, choice }) => currentChoice(name) !== choice);
+    if (!changed.length) { includePrerequisites(choices); return; }
+    for (const { name, choice } of changed) {
       let row = rows.find((c) => c.name.toLowerCase() === name.toLowerCase());
       if (!row) { row = { name, status: 'unsure', note: null }; rows.push(row); }
       row.status = assessmentStatus(choice);

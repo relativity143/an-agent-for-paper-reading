@@ -57,7 +57,8 @@ function conceptHtml(concept, index) {
     .join('；');
   return `
     <li class="concept">
-      <h5><span class="concept-no">${index + 1}</span>${renderInline(concept.name || '')}</h5>
+      <h5><span class="concept-no">${index + 1}</span>${renderInline(concept.name || '')}${concept.brief ? '<span class="concept-brief" title="讲得不够深入，不记作讲过">只简单提到，不算讲过</span>' : ''}</h5>
+      ${concept.definition ? `<p class="definition"><span class="tag tag-plain">定义</span>${renderInline(concept.definition)}</p>` : ''}
       <div class="role">
         <span class="tag">在这篇文章里</span>
         ${blocks(concept.in_this_paper)}
@@ -71,12 +72,28 @@ function conceptHtml(concept, index) {
     </li>`;
 }
 
-function pointCard(x) {
-  const assumes = (x.assumes || []).map((a) => `
+// “这里默认你知道”：已经会的合成一行，只列名字（各自怎么用到收在可展开的一栏里）；
+// 讲过、还不懂、这一轮补的照旧一条一行，带位置和说明。
+function assumesList(list) {
+  const items = (list || []).filter((a) => a && typeof a === 'object');
+  const known = items.filter((a) => a.status === 'known');
+  const rest = items.filter((a) => a.status !== 'known').map((a) => `
     <li><span class="pill pill-${STATUS_LABEL[a.status] ? a.status : 'other'}">${STATUS_LABEL[a.status] || escapeHtml(String(a.status || ''))}</span>
     <span class="assume-name">${renderInline(a.concept || '')}</span>
     ${a.explained_at ? refChip(a.explained_at) : ''}
-    ${a.note ? `<span class="assume-note">${renderInline(a.note)}</span>` : ''}</li>`).join('');
+    ${a.note ? `<span class="assume-note">${renderInline(a.note)}</span>` : ''}</li>`);
+  if (known.length) {
+    const names = known.map((a) => `<span class="assume-name">${renderInline(a.concept || '')}</span>`).join('<span class="assume-sep">、</span>');
+    const notes = known.filter((a) => a.note).map((a) => `<li><strong>${renderInline(a.concept || '')}：</strong>${renderInline(a.note)}</li>`).join('');
+    rest.unshift(`
+    <li class="assume-known"><span class="pill pill-known">已经会</span>${names}
+    ${notes ? `<details class="assume-known-notes"><summary>这一轮怎么用到它们</summary><ul>${notes}</ul></details>` : ''}</li>`);
+  }
+  return rest.join('');
+}
+
+function pointCard(x) {
+  const assumes = assumesList(x.assumes);
   const unexpanded = (x.unexpanded || []).map((t) => `<button type="button" class="term" data-term="${escapeHtml(t)}">${renderInline(t)}</button>`).join('');
   const progress = x.progress || {};
   const next = progress.next;
@@ -153,15 +170,26 @@ function routeList(items, extraClass) {
 }
 
 // 术语表：回顾卡片里一张，顶栏“术语表”按钮打开的对话框里也是这张（glossary.js）。
+// 术语表：每个词先给定义，再用一行小字说它在本文中做什么。
+// 条目可以是回顾里模型写的 {term, definition?, meaning}（meaning 是本文中的意思），
+// 也可以是术语表对话框合成的 {term, definition, role, more, definition_from}。
 export function glossaryTable(entries) {
-  const rows = (entries || []).map((g) => `
+  const rows = (entries || []).map((g) => {
+    const definition = g.definition || null;
+    const role = g.role !== undefined ? g.role : g.meaning;
+    const fromItself = g.definition_from === 'itself';
+    const more = (g.more || []).filter((m) => m && m.text);
+    return `
     <tr><th scope="row">${renderInline(g.term || '')}
     <span class="pill pill-${g.status === 'untaught' ? 'other' : escapeHtml(g.status || 'other')}">${GLOSSARY_STATUS[g.status] || escapeHtml(String(g.status || ''))}</span>
     ${g.auto ? '<span class="glossary-auto">取自讲解</span>' : ''}</th>
-    <td>${renderInline(g.meaning || '')}${g.more ? `<details class="glossary-more"><summary>讲解里的原话</summary>${renderBlocks(g.more)}</details>` : ''}</td>
-    <td>${whereText(g.first_seen)}</td><td>${g.explained_at ? whereText(g.explained_at) : '—'}</td></tr>`).join('');
+    <td>${definition ? `<div class="glossary-def">${renderInline(definition)}${fromItself ? '<span class="glossary-from" title="这一轮讲解没有单独写定义，取自“它本身”一栏的开头">（取自“它本身”）</span>' : ''}</div>` : ''}
+    ${role ? `<p class="glossary-role"><span class="glossary-role-tag">在本文中</span>${renderInline(role)}</p>` : ''}
+    ${more.length ? `<details class="glossary-more"><summary>讲解里的原话</summary>${more.map((m) => `<p class="glossary-more-label">${escapeHtml(m.label)}</p>${renderBlocks(m.text)}`).join('')}</details>` : ''}</td>
+    <td>${whereText(g.first_seen)}</td><td>${g.explained_at ? whereText(g.explained_at) : '—'}</td></tr>`;
+  }).join('');
   return rows ? `<div class="table-wrap"><table class="glossary">
-    <thead><tr><th scope="col">术语或符号</th><th scope="col">本文中的意思</th><th scope="col">首次出现</th><th scope="col">讲过的位置</th></tr></thead>
+    <thead><tr><th scope="col">术语或符号</th><th scope="col">定义</th><th scope="col">首次出现</th><th scope="col">讲过的位置</th></tr></thead>
     <tbody>${rows}</tbody></table></div>` : '';
 }
 
@@ -195,15 +223,13 @@ function deepOutlineCard(x) {
 }
 
 function deepCard(x) {
-  const assumes = (x.assumes || []).map((a) => `
-    <li><span class="pill pill-${STATUS_LABEL[a.status] ? a.status : 'other'}">${STATUS_LABEL[a.status] || escapeHtml(String(a.status || ''))}</span>
-    <span class="assume-name">${renderInline(a.concept || '')}</span>
-    ${a.explained_at ? refChip(a.explained_at) : ''}
-    ${a.note ? `<span class="assume-note">${renderInline(a.note)}</span>` : ''}</li>`).join('');
+  const assumes = assumesList(x.assumes);
   const foundations = (x.foundations || []).map((f) => `
     <li><strong>${renderInline(f.name || '')}</strong>
     <span class="pill ${f.taught ? 'pill-new' : ''}">${f.taught ? '这里补讲' : '前面讲过'}</span>
+    ${f.taught && f.brief ? '<span class="concept-brief" title="讲得不够深入，不记作讲过">只简单提到，不算讲过</span>' : ''}
     ${!f.taught && f.explained_at ? whereText(f.explained_at) : ''}
+    ${f.taught && f.definition ? `<p class="definition"><span class="tag tag-plain">定义</span>${renderInline(f.definition)}</p>` : ''}
     ${f.use ? `<div>${renderInline(f.use)}</div>` : ''}
     ${f.taught && f.itself ? `<div class="deep-itself">${renderBlocks(f.itself)}</div>` : ''}</li>`).join('');
   const simplified = (x.simplified_before || []).map((t) => `<li>${renderInline(t)}</li>`).join('');

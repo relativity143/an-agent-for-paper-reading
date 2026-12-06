@@ -67,7 +67,8 @@ export function createReadingContext(root, { api, paper, setBusy, restoreChoices
 
   function contextFor(goal) {
     return ['读者对本文所需基础的逐项自评：', ...items.map((item, index) => `${item.name}：${LABELS[selected[index]]}。`),
-      '已经会的可直接使用；需要补的先讲必要基础；不确定的先做简短确认，不假定掌握。', ...(goal ? [`本次阅读目标：${goal}`] : [])].join('\n');
+      '已经会的可直接使用；需要补的先讲必要基础；不确定的先做简短确认，不假定掌握。',
+      '这是开始阅读时的自评；之后读者在讲解下的反馈记在概念记录里，两者不同时以概念记录为准。', ...(goal ? [`本次阅读目标：${goal}`] : [])].join('\n');
   }
 
   function useSelection(context, goal) {

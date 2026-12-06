@@ -609,3 +609,21 @@ span.math-display { display: block; margin: 6px 0; text-align: center; overflow-
 .glossary-more summary { cursor: pointer; }
 .glossary-more p { margin: 4px 0; }
 .glossary td:last-child { white-space: nowrap; }
+
+/* “这里默认你知道”里已经会的合成一行 */
+.assumes li.assume-known { gap: 4px 0; }
+.assumes li.assume-known .pill { margin-right: 8px; }
+.assume-sep { color: var(--ink-soft); }
+.assume-known-notes { flex-basis: 100%; font-size: 13.5px; color: var(--ink-soft); }
+.assume-known-notes summary { cursor: pointer; }
+.assume-known-notes ul { margin: 4px 0 0; padding-left: 18px; }
+
+/* 定义：讲解卡片里概念名下面一行，术语表里每条的主文字 */
+.concept .definition, .deep-foundations .definition { margin: 6px 0 8px; font-weight: 500; }
+.concept .definition .tag, .deep-foundations .definition .tag { margin-right: 6px; }
+.concept-brief { margin-left: 8px; font-size: 12px; font-weight: 400; color: var(--ink-soft); border: 1px dotted var(--ink-soft); border-radius: 999px; padding: 0 8px; white-space: nowrap; vertical-align: middle; }
+.glossary-def { font-size: 13.5px; }
+.glossary-from { margin-left: 4px; font-size: 11px; color: var(--ink-soft); }
+.glossary-role { margin: 4px 0 0; font-size: 12.5px; color: var(--ink-soft); }
+.glossary-role-tag { display: inline-block; margin-right: 6px; padding: 0 5px; border: 1px solid var(--line); border-radius: 3px; font-size: 11px; }
+.glossary-more-label { margin: 6px 0 2px; font-weight: 600; }
