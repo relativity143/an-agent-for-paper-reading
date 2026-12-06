@@ -177,7 +177,7 @@ class StageContractTests(unittest.TestCase):
         self.assertEqual(self.check(value)["steps"], [])
         self.invalid({**value, "note": None}, "note")
         self.invalid({**value, "off_route": [covered(point())]})
-        self.invalid({**value, "remaining": []}, "remaining")
+        self.assertEqual(self.check({**value, "remaining": []})["remaining"], self.route)
         self.invalid(value, history=[])
 
     def test_new_glossary_requires_both_definition_and_paper_meaning(self):
@@ -199,15 +199,35 @@ class StageContractTests(unittest.TestCase):
         result = self.check(value)
         self.assertEqual(result["steps"][0]["covered"][0]["foundations"], ["旧讲解", "深入"])
 
-    def test_recap_rejects_invented_points_locations_foundations_and_step_names(self):
+    def test_recap_computes_route_metadata_after_validating_the_model_fields(self):
+        first = point(step=1)
+        value = self.recap([first])
+        model_properties = stages.schema("recap")["properties"]
+        self.assertNotIn("remaining", model_properties)
+        self.assertEqual(set(model_properties["steps"]["items"]["properties"]), {"step", "covered"})
+        self.overview["route"]["steps"][1]["range"] = "从测量方法读到附录中的补充假设"
+        value["steps"][0]["name"] = "错别字"
+        value["remaining"] = [{"range": "模型猜的章节", "step": 99}]
+        original = deepcopy(value)
+        result = self.check(value)
+        self.assertEqual(result["steps"][0]["name"], self.route[0]["name"])
+        self.assertEqual(result["remaining"], self.overview["route"]["steps"][1:])
+        self.assertEqual(value, original)
+        result["remaining"][0]["range"] = "修改返回的副本"
+        self.assertEqual(self.overview["route"]["steps"][1]["range"], "从测量方法读到附录中的补充假设")
+        self.overview["route"]["steps"][1]["range"] = None
+        self.invalid(value, "history.overview.route.steps[1].range")
+
+    def test_recap_rejects_invented_points_locations_foundations_and_wrong_step_groups(self):
         base = self.recap([point(), point("结果", 2, "S2.p1")])
         mutations = [
             lambda value: value["steps"][0]["covered"][0].update(point="不存在的讲解"),
             lambda value: value["steps"][0]["covered"][0].update(where=location("S1.p2")),
             lambda value: value["steps"][0]["covered"][0].update(foundations=["只在导读提到的基础"]),
-            lambda value: value["steps"][0].update(name="改名"),
+            lambda value: value["steps"][0].update(step=3),
+            lambda value: value["steps"].pop(),
+            lambda value: value["steps"].append(deepcopy(value["steps"][0])),
             lambda value: value["steps"].reverse(),
-            lambda value: value["remaining"].clear(),
             lambda value: value["steps"][0]["covered"].append(covered(point())),
             lambda value: value["glossary"][0].update(first_seen="not-in-paper"),
         ]
@@ -246,6 +266,20 @@ class StageContractTests(unittest.TestCase):
         # Ambiguous nested ranges must not be guessed into one step.
         self.overview["route"]["steps"][1]["range"] = "S1.p1"
         self.invalid(value)
+
+    def test_old_pdf_point_without_step_is_off_route_when_prose_cannot_locate_it(self):
+        self.overview["route"]["steps"][0]["range"] = "第 1 页引入模型，第 3 页比较参数"
+        self.overview["route"]["steps"][1]["range"] = "PDF 第 2 页"
+        self.overview["route"]["steps"][2]["range"] = "PDF 第 4 页"
+        old_point = point(step=None)
+        old_point["where"] = location(page=1)
+        value = self.recap([old_point])
+        value.pop("remaining")
+        value["glossary"][0]["first_seen"] = "PDF 第 1 页"
+        result = self.check(value, pages=4)
+        self.assertEqual(result["steps"], [])
+        self.assertEqual(result["off_route"], value["off_route"])
+        self.assertEqual(result["remaining"], self.overview["route"]["steps"])
 
     def test_outline_requires_three_to_eight_continuous_sections_and_final_title(self):
         self.check(outline())
@@ -303,13 +337,26 @@ class StageContractTests(unittest.TestCase):
     def test_deep_matches_immutable_outline_and_rejects_skips_or_corrupt_history(self):
         self.invalid(deep(), "目录")
         self.history.append(outline())
-        for field, replacement in [("section", 2), ("section", True), ("section", 9),
-                                   ("sections_total", 4), ("title", "改名"), ("range", "S2")]:
-            value = deep()
-            value[field] = replacement
-            self.invalid(value)
+        for section in (2, True, 9):
+            self.invalid({**deep(), "section": section}, "section")
+        expected = deep()
+        model = stages.schema("deep")
+        self.assertIn("section", model["required"])
+        props = model["properties"]
+        for field in ("sections_total", "title", "range"):
+            self.assertNotIn(field, props)
+        self.assertFalse({"status", "explained_at"} & props["assumes"]["items"]["properties"].keys())
+        self.assertNotIn("explained_at", props["foundations"]["items"]["properties"])
+        legacy = dict(expected, sections_total=4, title="改名", range="S404")
+        actual = self.check(legacy)
+        for field in ("sections_total", "title", "range"):
+            self.assertEqual(actual[field], expected[field])
         self.invalid(deep(), history=[self.overview, outline(), deep(2)])
+        self.invalid(deep(2), history=[self.overview, outline(), dict(deep(), title="更改过的标题")])
         self.invalid(deep(), history=[self.overview, outline(), outline()])
+        damaged = outline()
+        damaged["sections"][0]["range"] = None
+        self.invalid(deep(), "history.deep_outline.sections[0].range", history=[self.overview, damaged])
 
     def test_deep_foundation_boolean_and_both_column_relationships(self):
         self.history.append(outline())
@@ -317,10 +364,13 @@ class StageContractTests(unittest.TestCase):
             value = deep()
             value["foundations"][0]["taught"] = taught
             self.invalid(value, "taught")
-        for itself, explained_at in ((None, None), ("", None), ("说明", "S1.p1")):
+        for itself in (None, ""):
             value = deep()
-            value["foundations"][0].update(itself=itself, explained_at=explained_at)
+            value["foundations"][0]["itself"] = itself
             self.invalid(value)
+        value = deep()
+        value["foundations"][0]["explained_at"] = "S1.p1"
+        self.assertIsNone(self.check(value)["foundations"][0]["explained_at"])
         value = deep()
         value["foundations"][0]["name"] = "x" * 81
         self.invalid(value)
@@ -343,7 +393,9 @@ class StageContractTests(unittest.TestCase):
         self.record["concepts"][0].update(status="known", where=None)
         self.invalid(value)
         self.record["concepts"][0]["where"] = "S1.p2"
-        self.invalid(value)
+        self.assertEqual(self.check(value)["foundations"][0]["explained_at"], "S1.p2")
+        self.record["concepts"][0]["where"] = "S404"
+        self.invalid(value, "explained_at")
         self.record["concepts"][0]["where"] = "S1.p1"
         value["foundations"][0]["definition"] = BASIS_DEFINITION
         self.invalid(value, "definition")
@@ -378,16 +430,15 @@ class StageContractTests(unittest.TestCase):
         value["assumes"] = [{"concept": "基矢", "status": "unsure",
                              "explained_at": "S1.p1", "note": "读者反馈。"}]
         self.check(value)
-        for field, replacement in [("status", "known"), ("explained_at", "S2.p1")]:
-            changed = deepcopy(value)
-            changed["assumes"][0][field] = replacement
-            self.invalid(changed, "assumes")
+        stale = deepcopy(value)
+        stale["assumes"][0].update(status="known", explained_at="S404")
+        self.assertEqual(self.check(stale)["assumes"], value["assumes"])
         value["foundations"] = []
         self.invalid(value, "unsure")
         value["assumes"] = [{"concept": "未记录", "status": "new", "explained_at": None, "note": "本轮起点。"}]
         self.check(value)
         value["assumes"][0]["status"] = "explained"
-        self.invalid(value)
+        self.assertEqual(self.check(value)["assumes"][0]["status"], "new")
         value["assumes"] = []
         value["unexpanded"] = ["基矢"]
         self.invalid(value, "unexpanded")

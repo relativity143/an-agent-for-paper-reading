@@ -135,6 +135,71 @@ class StageServiceTests(unittest.TestCase):
             self.assertNotIn(private, prompt)
         self.assertEqual((self.home / "profile.json").read_bytes(), before)
 
+    def test_pdf_recap_restores_route_fields_and_checks_displayed_point_groups(self):
+        data = core.read_json(self.path / "paper.json")
+        data.update(source="local_pdf", sections=[], paragraphs=[], figures=[], equations=[])
+        core.write_json(self.path / "paper.json", data)
+        (self.path / "paper.pdf").write_bytes(b"%PDF-synthetic-only")
+        pages = [f"Synthetic model source text. Page {page}." for page in range(1, 21)]
+        ranges = ["PDF 第 1 页", "PDF 第 2 页", "PDF第10页式（6）及影响半径定义；第17页初始条件",
+                  "PDF第10页种群积分；第17–20页种群模型", "PDF 第 18–19 页", "第20页讨论与结论"]
+        route = [{"step": number, "name": f"主线第{number}步", "range": span}
+                 for number, span in enumerate(ranges, start=1)]
+        overview = pdf_response(fixtures.overview())
+        overview["route"]["steps"] = copy.deepcopy(route)
+
+        with patch("server.service._extract_pdf_pages", return_value=pages):
+            self.shown(overview)
+            model = pdf_response(recap())
+            del model["remaining"]
+            model["note"] = None
+            for step in (1, 2):
+                point = pdf_response(fixtures.point(f"Foundation {step}"))
+                point["point"] = f"Taught point {step}"
+                point["where"]["page"] = step
+                point["concepts"][0]["in_this_paper_where"] = [f"PDF 第 {step} 页"]
+                point["progress"].update(step=step, steps_total=len(route))
+                point["progress"]["next"]["where"]["page"] = step + 1
+                displayed = self.shown(point)
+                covered = recap(covered=[displayed])["steps"][0]["covered"]
+                model["steps"].append({"step": step, "covered": covered})
+
+            legacy = copy.deepcopy(model)
+            legacy["steps"][0]["name"] = "主线第1部"
+            legacy["steps"][1]["name"] = route[1]["name"]
+            legacy["remaining"] = [{"step": 2, "name": "讲过的步骤", "range": "模型改写的范围"}]
+            reviews = []
+            for label, response in (("omitted", model), ("legacy", legacy)):
+                with self.subTest(response=label):
+                    calls = len(self.backend.prompts)
+                    review = self.shown(response, "recap")
+                    self.assertEqual(len(self.backend.prompts), calls + 1)
+                    self.assertEqual(review["remaining"], route[2:])
+                    self.assertEqual(review["steps"], [
+                        dict(group, name=step["name"]) for group, step in zip(model["steps"], route)
+                    ])
+                    reviews.append(review)
+
+            invalid = copy.deepcopy(model)
+            first, second = invalid["steps"]
+            first["covered"], second["covered"] = second["covered"], first["covered"]
+            self.backend.responses = [invalid, invalid]
+            calls = len(self.backend.prompts)
+            kind, message = self.turn(mode="recap")
+            self.assertEqual(kind, "error")
+            self.assertIn("未保存", message)
+            self.assertIn("stage.covered", self.backend.prompts[-1])
+            self.assertEqual(len(self.backend.prompts), calls + 2)
+
+        reopened = Application(self.store, fixtures.FakeBackend())
+        self.addCleanup(reopened.close)
+        history = reopened.history(PAPER)
+        self.assertEqual(history[0]["route"]["steps"], route)
+        self.assertEqual([item for item in history if item["type"] == "recap"], reviews)
+        receipts = [item["explanation_id"] for item in self.store.log_show(PAPER, last=0)
+                    if item["type"] == "recap"]
+        self.assertEqual(receipts, [review["id"] for review in reviews])
+
     def test_recap_glossary_is_written_on_display_and_latest_replaces_old(self):
         self.shown(fixtures.overview())
         kind, first = self.turn(recap("Old term"), "recap")
@@ -254,6 +319,42 @@ class StageServiceTests(unittest.TestCase):
         self.assertEqual(self.items()["New deep term"]["explained_in"], result["id"])
         self.app.acknowledge(PAPER, result["id"])
         self.assertEqual(self.app.record(PAPER)["version"], before["version"] + 1)
+
+    def test_deep_uses_displayed_outline_and_record_while_checking_new_pdf_quotes(self):
+        data = core.read_json(self.path / "paper.json")
+        data.update(source="pdf_only", sections=[], paragraphs=[], figures=[], equations=[])
+        core.write_json(self.path / "paper.json", data)
+        (self.path / "paper.pdf").write_bytes(b"%PDF-synthetic-only")
+        with patch("server.service._extract_pdf_pages", return_value=["Synthetic model source text."]):
+            self.shown(pdf_response(fixtures.overview()))
+            self.shown(pdf_response(fixtures.point("Recorded concept")))
+            outline = self.shown(pdf_response(deep_outline()), "deep")
+            state_path = self.path / "agent-state.json"
+            state = core.read_json(state_path)
+            legacy_range = "PDF第1页模型设定及图中使用的定义"
+            state["explanations"][-1]["sections"][0]["range"] = legacy_range
+            core.write_json(state_path, state)
+
+            value = pdf_response(deep(1, [foundation("Recorded concept", False)]))
+            for name in ("sections_total", "title", "range"):
+                del value[name]
+            del value["foundations"][0]["explained_at"]
+            value["assumes"] = [{"concept": "Recorded concept", "note": "沿用前文定义。"}]
+            calls = len(self.backend.prompts)
+            result = self.shown(value, "deep")
+            self.assertEqual(len(self.backend.prompts), calls + 1)
+            self.assertEqual(result["sections_total"], len(outline["sections"]))
+            self.assertEqual(result["title"], outline["sections"][0]["title"])
+            self.assertEqual(result["range"], legacy_range)
+            self.assertEqual(result["assumes"][0], dict(value["assumes"][0], status="explained",
+                                                        explained_at="PDF 第 1 页"))
+            self.assertEqual(result["foundations"][0]["explained_at"], "PDF 第 1 页")
+
+            invalid = pdf_response(deep(2))
+            invalid["where"]["quote"] = "A passage absent from the source."
+            self.backend.responses = [invalid, invalid]
+            self.assertEqual(self.turn(mode="deep")[0], "error")
+            self.assertEqual(self.app.history(PAPER)[-1], result)
 
     def test_deep_unclear_marks_taught_terms_without_repeating_mainline(self):
         self.shown(fixtures.overview())
