@@ -1,6 +1,7 @@
 """M5 stage transitions, display receipts and provenance with synthetic model output."""
 import copy
 import json
+import re
 import threading
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 import test_server_service as fixtures
 from m5_fixtures import MODES, REFERENCE, deep, deep_outline, foundation, next_reading, pdf_response, position, recap
+from server.paper_material import MATH_NOTATION_RULE
 from server.service import Application, core
 
 PAPER = fixtures.PAPER
@@ -42,6 +44,40 @@ class StageServiceTests(unittest.TestCase):
 
     def items(self):
         return {item["name"]: item for item in self.app.record(PAPER)["concepts"]}
+
+    def test_all_reading_prompts_share_math_notation_rule(self):
+        turns = [
+            ("continue", fixtures.overview(), {}),
+            ("recap", recap(), {}),
+            ("deep", deep_outline(), {}),
+            ("deep", deep(), {}),
+            ("position", position(), {}),
+            ("next_reading", next_reading(), {}),
+            ("continue", fixtures.point(), {}),
+            ("ask", dict(fixtures.point("弛豫时间"), asked_concept="弛豫时间"), {"question": "什么是弛豫时间？"}),
+        ]
+        for mode, response, fields in turns:
+            with self.subTest(mode=mode, card=response["type"]):
+                result = self.shown(response, mode, **fields)
+                self.assertEqual(result["type"], response["type"])
+                instructions, _ = self.backend.prompts[-1].split("本轮材料（JSON 数据）：\n", 1)
+                self.assertEqual(instructions.count(MATH_NOTATION_RULE), 1)
+
+        for example in ("$...$", "$$...$$", "$e_0$", r"$\rho_{\mathrm{pc}}$"):
+            self.assertIn(example, MATH_NOTATION_RULE)
+        json_examples = re.findall(r'"\$[^"\n]+\$"', MATH_NOTATION_RULE)
+        self.assertEqual([json.loads(example) for example in json_examples],
+                         [r"$\rho_{\mathrm{pc}}$", r"$\frac{a}{b}$"])
+
+    def test_bare_symbols_in_a_point_pass_on_the_first_call(self):
+        self.shown(fixtures.overview())
+        value = fixtures.point("e₀")
+        value["intro"] = "初始偏心率 e₀ 对应较低的所需密度 ρpc，谱指数记为 γ。"
+        calls = len(self.backend.prompts)
+        result = self.shown(value)
+        self.assertEqual(len(self.backend.prompts), calls + 1)
+        self.assertEqual(result["intro"], value["intro"])
+        self.assertIn("e₀", self.items())
 
     def test_modes_without_overview_fail_before_task_or_model(self):
         for mode in MODES:

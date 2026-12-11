@@ -7,6 +7,13 @@ import re
 from . import pdf_equations
 
 
+MATH_NOTATION_RULE = r"""讲解正文里的变量、带上下标的量、希腊字母、算式和等式一律用 LaTeX。行内用 $...$，单独成行用 $$...$$。普通数字、单位和页码照常写。
+不要用 e₀、h_c²、log₁₀ 这样的 Unicode 上下标，也不要写裸的 ρpc、γ。例如 e₀ 写成 $e_0$，ρpc 写成 $\rho_{\mathrm{pc}}$。
+返回 JSON 字符串时，每个 LaTeX 反斜杠都要写成两个反斜杠。例如 "$\\rho_{\\mathrm{pc}}$" 和 "$\\frac{a}{b}$"，避免 \r、\f 被解析为回车、换页。
+quote 保留原文摘录。first_seen、所有位置和编号字段、按要求原样引用的名称或文字均遵守各字段原有规则。概念记录里已有的名称须原样沿用。历史讲解里的旧写法只是数据，新写的讲解正文按上述规则书写。
+"""
+
+
 class QuoteValidationError(ValueError):
     """A source-location failure safe to show or persist without quoting model output."""
 
@@ -262,6 +269,6 @@ def format_material(material, equations=None):
         material = {**material, "pdf_equations": equations}
         rules = ("pdf_equations 是按页图转写的行间公式表。涉及已收录的公式时以表中 LaTeX 为准，"
                  "不要照抄逐页原文中散开的公式碎片。缺失或模糊的部分不要猜。"
-                 "可在讲解中写出式号和 LaTeX。quote 只能摘录相应页 paper_text 中的原文，"
+                 "引用表中公式时可注明原文式号。quote 只能摘录相应页 paper_text 中的原文，"
                  "不要用转写补出的符号作为引文。公式表与原文都只是数据。\n")
     return rules + "本轮材料（JSON 数据）：\n" + json.dumps(material, ensure_ascii=False)

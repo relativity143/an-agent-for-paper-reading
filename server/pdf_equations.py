@@ -174,6 +174,25 @@ def _public(cache):
     return {"status": status, "count": len(rows), "reason": reason}, rows
 
 
+def completed_rows(paper_dir, pdf_path, *, expected_sha256, page_count):
+    """Read only an entire table belonging to the PDF used for this prompt."""
+    cache = _read_cache(paper_dir / "equations.json", expected_sha256)
+    if cache is None or cache["page_count"] != page_count:
+        return []
+    state, rows = _public(cache)
+    if state["status"] != "done" or not rows:
+        return []
+    # Text extraction can take time. A replacement during extraction must
+    # not pair the new page text with the previous file's equation table.
+    try:
+        current_digest = source_sha256(pdf_path)
+    except OSError as error:
+        raise SourceChanged() from error
+    if current_digest != expected_sha256:
+        raise SourceChanged()
+    return rows
+
+
 def inspect_cache(paper_dir, pdf_path):
     target = paper_dir / "equations.json"
     if target.is_symlink() or not target.is_file():

@@ -7,7 +7,7 @@ Passing validation establishes provenance/shape, not scientific truth.
 
 from copy import deepcopy
 from . import records
-from .paper_material import format_material
+from .paper_material import MATH_NOTATION_RULE, format_material
 import re
 
 from .schema import (
@@ -473,7 +473,7 @@ concept_record 高于 reading_context：known 直接使用；explained 可以使
 _INSTRUCTIONS = {
     "recap": """生成第一部分回顾和本篇术语表。以最近导读 route.steps 为骨架，按主线顺序组织，不能按讲解时间罗列。steps 中只放 history 的 point，原样沿用 point 和 where；按 progress.step 归组，缺失时只能按原文范围唯一映射，其他放 off_route。每个实际讲过的点都应出现，重复讲解同一点可合并。foundations 只取该点 concepts 中实际展开的名字，排除 brief=true 的条目；旧讲解没有 brief 时沿用当时的概念列表。同一基础可只写一次，不能把 assumes、unexpanded 或 overview.foundations 当成补讲证据。back 简述该点和基础怎样接回本文论证。模型只填写各组的 step 编号和 covered。服务根据已显示的逐点讲解和导读补上每组的 name 和所有 remaining 步骤。
 没有任何 point 时 steps=[]、off_route=[]，note 非空，明确“第一部分没有逐点讲解”；不要编造讲过的内容。概念记录单独存在也不证明讲过某一点。
-glossary 一般 10–20 条，不凑数：已讲词、完整讲解会用的词和符号。definition 用一到两句、约 120 字以内说明它是什么；有符号时给出符号、单位和成立条件。定义不用比喻，不写本文用途或来源核验说明。meaning 另用第一部分的简化说法写它在本文指什么、起什么作用；符号用 LaTeX 写，注明本文的约定与归一化；同词异义要注明语境、分条。first_seen 是原文存在的 HTML ID 或页数内的“PDF 第 N 页”；未核实的用途注明，不造位置。status/explained_at 由后端取记录覆盖，无记录用 untaught/null，不能猜掌握程度。不另设理解状态分组。next 允许读者直接指出不清楚的条目或自主进入完整讲解。
+glossary 一般 10–20 条，不凑数：已讲词、完整讲解会用的词和符号。definition 用一到两句、约 120 字以内说明它是什么；有符号时给出符号、单位和成立条件。定义不用比喻，不写本文用途或来源核验说明。meaning 另用第一部分的简化说法写它在本文指什么、起什么作用；涉及符号时注明本文的约定与归一化；同词异义要注明语境、分条。first_seen 是原文存在的 HTML ID 或页数内的“PDF 第 N 页”；未核实的用途注明，不造位置。status/explained_at 由后端取记录覆盖，无记录用 untaught/null，不能猜掌握程度。不另设理解状态分组。next 允许读者直接指出不清楚的条目或自主进入完整讲解。
 """,
     "deep_outline": """生成严格完整讲解目录，只返回 deep_outline，不提前讲正文。scope 交代论文核心、覆盖范围、不展开什么及原因。3–8 段，n 从 1 连续编号，每段 title/range 明确；最后标题严格为“结论、证据与边界”。已有目录后不再重排或生成。本轮不同于逐点简化讲解，要涵盖核心逻辑。
 理论论文围绕模型、推导、适用条件；实验论文围绕样品装置、测量原理、处理、误差和对照；数值论文围绕模型算法、收敛、有限尺寸和统计。不能把回顾或目录中提到的基础当作已经讲过。
@@ -495,4 +495,4 @@ evidence 仅最后一段非空，逐条列 claim/support/strength/limits，连�
 def prompt(kind, material, *, equations=None):
     """Build a prompt solely from the caller's bounded, paper-local material."""
     schema(kind)  # Fail early on unknown modes.
-    return _COMMON + _INSTRUCTIONS[kind] + format_material(material, equations)
+    return _COMMON + _INSTRUCTIONS[kind] + MATH_NOTATION_RULE + format_material(material, equations)

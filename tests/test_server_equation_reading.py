@@ -143,15 +143,91 @@ class EquationReadingTests(TestCase):
         self.assertEqual(self.app.history(PAPER), [])
         self.assertIsNone(self.app.metadata(PAPER)["equations"])
 
-    def test_disabled_setting_hides_existing_cache_and_never_renders(self):
-        self.assertEqual(self.prepare()[0], "result")
+    def test_disabled_setting_reuses_complete_cache_without_rewriting_history(self):
+        overview = fixtures.overview()
+        overview["model"]["summary"] = "The original explanation used e₀."
+        kind, result = self.turn(overview, "continue")
+        self.assertEqual(kind, "result", result)
+        self.app.acknowledge(PAPER, result["id"])
+        self.assertEqual((len(self.calls), self.render.call_count), (1, 1))
+
+        state = self.path / "agent-state.json"
+        cache = self.path / "equations.json"
+        config = self.home / "config.json"
+        old_state, old_cache = state.read_bytes(), cache.read_bytes()
+        old_cache_mtime = cache.stat().st_mtime_ns
+        old_history = self.app.history(PAPER)
         self.app.update_settings({"pdf_equations": False})
+        old_config = config.read_bytes()
         self.assertIsNone(self.app.metadata(PAPER)["equations"])
         self.assertEqual(self.app.content(PAPER)["equations"], [])
-        kind, result = self.turn(fixtures.overview(), "continue")
+        self.calls.clear()
+        self.render.reset_mock()
+
+        kind, result = self.prepare()
         self.assertEqual(kind, "result", result)
-        self.assertNotIn("pdf_equations", self.material(self.backend.prompts[-1]))
-        self.assertEqual((len(self.calls), self.render.call_count), (1, 1))
+        self.assertEqual(self.material(self.backend.prompts[-1])["pdf_equations"], [ROW])
+        self.assertEqual(state.read_bytes(), old_state)
+        kind, result = self.turn(fixtures.point(), "continue")
+        self.assertEqual(kind, "result", result)
+        self.assertEqual(self.material(self.backend.prompts[-1])["pdf_equations"], [ROW])
+        self.assertEqual(self.app.history(PAPER)[:len(old_history)], old_history)
+        self.assertEqual(cache.read_bytes(), old_cache)
+        self.assertEqual(cache.stat().st_mtime_ns, old_cache_mtime)
+        self.assertEqual(config.read_bytes(), old_config)
+        self.render.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_disabled_setting_detects_pdf_replacement_before_using_cached_equations(self):
+        self.assertEqual(self.prepare()[0], "result")
+        self.app.update_settings({"pdf_equations": False})
+        cache = self.path / "equations.json"
+        original = cache.read_bytes()
+        self.backend.prompts.clear()
+        self.calls.clear()
+        self.render.reset_mock()
+
+        def replace_during_extraction(path):
+            path.write_bytes(b"%PDF replaced during extraction")
+            text = "A different document on the same number of pages."
+            return service.PaperMaterial(text, [text])
+
+        self.mock("server.service._pdf_material", side_effect=replace_during_extraction)
+        kind, message = self.turn(fixtures.overview(), "continue")
+        self.assertEqual(kind, "error")
+        self.assertIn("原件发生变化", message)
+        self.assertEqual(self.backend.prompts, [])
+        self.assertEqual(self.calls, [])
+        self.render.assert_not_called()
+        self.assertEqual(self.app.history(PAPER), [])
+        self.assertEqual(cache.read_bytes(), original)
+
+    def test_disabled_setting_skips_missing_incomplete_stale_or_empty_tables(self):
+        self.app.update_settings({"pdf_equations": False})
+        self.mock("server.service._extract_pdf_pages", return_value=[SOURCE] * 4)
+        cache = self.path / "equations.json"
+        batch = [{**ROW, "before": SOURCE}]
+        complete = {"format": 1, "source_sha256": service.pdf_equations.source_sha256(self.pdf),
+                    "page_count": 4, "batches": {"1": batch, "4": []}, "reason": None}
+        for name, saved in (
+            ("missing", None),
+            ("partial with rows", {**complete, "batches": {"1": batch}}),
+            ("stale PDF", {**complete, "source_sha256": "0" * 64}),
+            ("wrong page count", {**complete, "page_count": 1, "batches": {"1": batch}}),
+            ("all batches empty", {**complete, "batches": {"1": [], "4": []}}),
+        ):
+            with self.subTest(name=name):
+                if saved is not None:
+                    service.core.write_json(cache, saved)
+                before = cache.read_bytes() if cache.exists() else None
+                kind, result = self.prepare()
+                self.assertEqual(kind, "result", result)
+                self.assertNotIn("pdf_equations", self.material(self.backend.prompts[-1]))
+                self.assertEqual(cache.read_bytes() if cache.exists() else None, before)
+                self.assertFalse((self.path / ".equations.lock").exists())
+                self.render.assert_not_called()
+                self.assertEqual(self.calls, [])
+                (self.path / "prerequisites.json").unlink()  # Request a fresh prompt in each case.
 
     def test_transcription_only_latex_cannot_be_used_as_source_quote(self):
         bad = pdf_response(requirements())
@@ -171,12 +247,15 @@ class EquationReadingTests(TestCase):
             valid_ids=sorted(service.source_ids(self.data)))
         (self.path / "prerequisites.json").unlink()  # Explicitly regenerate with the cached equation.
         self.backend.prompts.clear()
-        with patch("server.service.MAX_PROMPT_CHARS", len(unaugmented)):
-            kind, message = self.prepare()
-        self.assertEqual(kind, "error")
-        self.assertIn("上下文上限", message)
-        self.assertEqual(self.backend.prompts, [])
-        self.assertEqual(len(self.calls), 1)
+        for enabled in (True, False):
+            with self.subTest(pdf_equations=enabled):
+                self.app.update_settings({"pdf_equations": enabled})
+                with patch("server.service.MAX_PROMPT_CHARS", len(unaugmented)):
+                    kind, message = self.prepare()
+                self.assertEqual(kind, "error")
+                self.assertIn("上下文上限", message)
+                self.assertEqual(self.backend.prompts, [])
+                self.assertEqual(len(self.calls), 1)
 
     def test_oversized_reading_request_spends_no_image_calls(self):
         with patch("server.service.MAX_PROMPT_CHARS", 120):
