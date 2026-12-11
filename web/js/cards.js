@@ -1,7 +1,11 @@
 // 右侧：把讲解对象（docs/agent-architecture.md 4.2 节）显示成卡片。
 // 讲解里的文字可能来自模型，一律先转义；缺少的可选字段不应让卡片崩掉。
 
-import { renderInline, renderBlocks, typeset, escapeHtml } from './rich.js';
+import { renderInline as inline, renderBlocks as paragraphs, withSymbols, typeset, escapeHtml } from './rich.js';
+
+// 讲解里没写成 LaTeX 的符号（e₀、ρpc）先补成公式再排。
+const renderInline = (text) => inline(withSymbols(text));
+const renderBlocks = (text) => paragraphs(withSymbols(text));
 
 // 和概念记录里的说法一致（record.js）：已经会、讲过、还不懂；记录里没有的是这一轮要补的。
 const STATUS_LABEL = {

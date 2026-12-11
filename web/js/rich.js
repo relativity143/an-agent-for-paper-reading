@@ -35,6 +35,44 @@ function mathPart(part) {
   return null;
 }
 
+// 模型有时不写 LaTeX，直接写 e₀、ρpc、h_c²、log₁₀ 这样的纯文字。withSymbols 把认得准的几种补成公式，只用在讲解上，
+// 不用在论文原文上。认不准的（单位 m²、复合词 μm、乘积 πf、代码、网址、in_this_paper 这类名字）一律不动。
+const GREEK = {
+  α: 'alpha', β: 'beta', γ: 'gamma', δ: 'delta', ε: 'varepsilon', ζ: 'zeta', η: 'eta', θ: 'theta', κ: 'kappa', λ: 'lambda',
+  μ: 'mu', ν: 'nu', ξ: 'xi', π: 'pi', ρ: 'rho', σ: 'sigma', τ: 'tau', φ: 'varphi', ϕ: 'phi', χ: 'chi', ψ: 'psi', ω: 'omega',
+  Γ: 'Gamma', Δ: 'Delta', Θ: 'Theta', Λ: 'Lambda', Ξ: 'Xi', Π: 'Pi', Σ: 'Sigma', Φ: 'Phi', Ψ: 'Psi', Ω: 'Omega',
+};
+const SUBS = Object.fromEntries([...'₀₁₂₃₄₅₆₇₈₉₊₋ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ'].map((c, i) => [c, '0123456789+-aehijklmnoprstuvx'[i]]));
+const SUPS = Object.fromEntries([...'⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿⁱ'].map((c, i) => [c, '0123456789+-ni'[i]]));
+const raw = String.raw;
+const G = Object.keys(GREEK).join(''), B = Object.keys(SUBS).join(''), P = Object.keys(SUPS).join('');
+const WORD = raw`A-Za-z0-9_\\${G}${B}${P}`;
+const SYMBOL = new RegExp([
+  '`[^`]*`', raw`https?:\/\/[^\s)]+`, // 代码和网址整段跳过
+  raw`(?<![${WORD}])(?:([ρσ])([A-Za-z]{1,4})|([δΔ])([A-Za-z])|(log|ln|[A-Za-z${G}])(?:([${B}]+)|_([A-Za-z0-9]{1,4}))?)`
+    + raw`([${P}]+)?(\([A-Za-z${G}]\))?(?![${WORD}])`,
+].join('|'), 'gu');
+const tex = (c) => (GREEK[c] ? `\\${GREEK[c]}` : c);
+const spell = (text, table) => [...text].map((c) => table[c]).join('');
+const subscript = (text) => (/^[A-Za-z]{2,}$/.test(text) ? `_{\\mathrm{${text}}}` : `_{${text}}`);
+
+export function withSymbols(text) {
+  return String(text).split(MATH).map((part) => {
+    if (mathPart(part)) return part;
+    return part.replace(SYMBOL, (all, density, name, change, variable, base, small, plain, power, call) => {
+      let out;
+      if (density) out = tex(density) + subscript(name);
+      else if (change) out = `${tex(change)} ${variable}`;
+      else if (base && (small || plain || GREEK[base])) {
+        out = (base.length > 1 ? `\\${base}` : tex(base)) + (small ? subscript(spell(small, SUBS)) : plain ? subscript(plain) : '');
+      } else return all;
+      if (power) out += `^{${spell(power, SUPS)}}`;
+      if (call) out += `(${tex(call[1])})`;
+      return `\\(${out}\\)`;
+    });
+  }).join('');
+}
+
 // 行内文字：公式原样保留给 KaTeX，其余部分转义后处理标记。
 export function renderInline(text) {
   return String(text).split(MATH).map((part) => {
