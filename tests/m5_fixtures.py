@@ -6,6 +6,13 @@ from test_server_service import LOCATION
 MODES = ("recap", "deep", "position", "next_reading")
 REFERENCE = {"id": "bib.bib3", "label": "[3]", "text": "Synthetic foundation used by the authors.",
              "links": ["https://example.org/synthetic-foundation"]}
+PDF_ARXIV_URL = "https://arxiv.org/abs/2301.01234"
+PDF_BIBLIOGRAPHY = """References
+[1] A. Smith, A synthetic initialization method, J. Models 1, 10 (2017).
+[2] B. Jones, An independent comparison, J. Models 2, 20 (2018). doi:10.1234/comparison
+[3] C. Chen, A synthetic foundation, J. Models 3, 30 (2023). doi:10.1234/foundation arXiv:2301.01234
+[4] D. Lee, Other measurements, J. Models 4, 40 (2024)."""
+
 BASIS_DEFINITION = "在给定向量空间里，基矢是一组线性无关且能张成整个空间的向量中的一个。"
 BASIS_TEACHING = (
     "可以从平面上的位移看出为什么要选基矢。选互相垂直的东、北两个单位向量，将一支箭的首尾分别投影到两条轴上，"
@@ -67,18 +74,18 @@ def deep(section=1, foundations=None):
             "unexpanded": [], "progress": {"text": f"第 {section} 段，共 3 段。"}, "highlights": []}
 
 
-def position():
+def position(url=REFERENCE["links"][0]):
     return {"type": "position", "items": [{"role": "foundation", "ref": "[3]",
             "name": "Synthetic foundation", "what": "Defines the toy model.",
             "relation": "The authors use this definition.", "said_by": "authors",
-            "checked": "citation", "url": REFERENCE["links"][0]}],
+            "checked": "citation", "url": url}],
             "note": "只核对了本文的引用上下文。"}
 
 
-def next_reading():
+def next_reading(url=REFERENCE["links"][0]):
     return {"type": "next_reading", "items": [{"kind": "notes", "name": "Synthetic foundation",
             "why": "Review the definition used here.", "missing": [], "ref": "[3]",
-            "checked": "citation", "url": REFERENCE["links"][0]}],
+            "checked": "citation", "url": url}],
             "note": "只根据本文参考文献推荐，未读取来源摘要。"}
 
 

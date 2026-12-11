@@ -16,7 +16,8 @@ from .schema import (
 )
 
 
-MODES = frozenset({"recap", "deep", "position", "next_reading"})
+CITATION_MODES = frozenset({"position", "next_reading"})
+MODES = CITATION_MODES | {"recap", "deep"}
 TYPES = MODES | {"deep_outline"}
 _FINAL_TITLE = "结论、证据与边界"
 
@@ -76,7 +77,7 @@ def schema(kind):
             "unexpanded": _array(_text()), "progress": _object({"text": _text()}),
             "highlights": _array(_location(label=True)),
         }
-    elif kind in {"position", "next_reading"}:
+    elif kind in CITATION_MODES:
         item = {"name": _text(), "ref": _text(nullable=kind == "next_reading"),
                 "checked": _enum(["citation", "abstract", "fulltext"]),
                 "url": _text(nullable=True)}
@@ -430,7 +431,7 @@ def validate(value, *, kind, paper, valid_ids, pages, record, history, reference
                     actual = indexed.get(item["term"].strip().casefold())
                     item["status"] = actual["status"] if actual else "untaught"
                     item["explained_at"] = actual["where"] if actual else None
-    elif kind in {"position", "next_reading"} and isinstance(result.get("items"), list):
+    elif kind in CITATION_MODES and isinstance(result.get("items"), list):
         for item in result["items"]:
             if isinstance(item, dict):
                 item["checked"] = "citation"
@@ -495,4 +496,9 @@ evidence 仅最后一段非空，逐条列 claim/support/strength/limits，连�
 def prompt(kind, material, *, equations=None):
     """Build a prompt solely from the caller's bounded, paper-local material."""
     schema(kind)  # Fail early on unknown modes.
-    return _COMMON + _INSTRUCTIONS[kind] + MATH_NOTATION_RULE + format_material(material, equations)
+    instructions = _INSTRUCTIONS[kind]
+    if kind in CITATION_MODES:
+        instructions += ("同一条文献同时有 arXiv 和 DOI 链接时，url 优先选该条里的 arXiv 原链接。"
+                         "note 用读者看得懂的话说明本文给出的线索或不足，不写 references、ref、label "
+                         "等内部字段名，也不写校验规则。\n")
+    return _COMMON + instructions + MATH_NOTATION_RULE + format_material(material, equations)

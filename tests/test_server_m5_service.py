@@ -410,12 +410,14 @@ class StageServiceTests(unittest.TestCase):
 
     def test_field_modes_fill_checked_and_reject_unsupported_provenance(self):
         self.shown(fixtures.overview())
+        self.assertEqual(self.material()["references"], [REFERENCE])
         for mode, make in (("position", position), ("next_reading", next_reading)):
             value = make()
             value["items"][0]["checked"] = "fulltext"
             result = self.shown(value, mode)
             self.assertEqual(result["items"][0]["checked"], "citation")
             self.assertEqual(self.material()["type"], mode)
+            self.assertEqual(self.material()["references"], [REFERENCE])
         invalid = position()
         invalid["items"][0]["said_by"] = "source"
         outside = next_reading()
@@ -429,6 +431,18 @@ class StageServiceTests(unittest.TestCase):
         fields = [item for item in self.store.log_show(PAPER, last=0) if item["type"] == "field"]
         self.assertEqual(fields, [])
 
+    def test_html_without_a_bibliography_returns_reader_note_without_generating(self):
+        data = core.read_json(self.path / "paper.json")
+        data["references"] = []
+        core.write_json(self.path / "paper.json", data)
+        self.shown(fixtures.overview())
+        for mode in ("position", "next_reading"):
+            card = self.shown(None, mode)
+            self.assertEqual((card["type"], card["items"]), (mode, []))
+            self.assertTrue(card["note"].strip())
+            self.assertNotRegex(card["note"], r"(?i)PDF|references|\bref\b|label")
+        self.assertEqual(len(self.backend.prompts), 1)
+
     def test_pdf_stages_use_page_locations_through_display_and_glossary(self):
         data = core.read_json(self.path / "paper.json")
         data.update(source="pdf_only", sections=[], paragraphs=[], figures=[], equations=[])
@@ -441,8 +455,13 @@ class StageServiceTests(unittest.TestCase):
             section = self.shown(pdf_response(deep(1)), "deep")
             self.assertEqual(section["where"], {"ids": [], "page": 1, "quote": "Synthetic model source text."})
             self.assertEqual(self.items()["Deep foundation"]["where"], "PDF 第 1 页")
-            self.shown(position(), "position")
-            self.shown(next_reading(), "next_reading")
+            # This metadata still carries the original HTML fixture's stale reference.
+            for prompt in self.backend.prompts:
+                material = json.loads(prompt.split("本轮材料（JSON 数据）：\n", 1)[1])
+                self.assertFalse(material.get("references"))
+                self.assertNotIn(REFERENCE["links"][0], prompt)
+            for mode in ("position", "next_reading"):
+                self.assertEqual(self.shown(None, mode)["items"], [])
         self.assertIn("PDF 第 1 页", (self.path / "glossary.md").read_text())
 
     def test_stages_do_not_consume_the_first_pending_question(self):

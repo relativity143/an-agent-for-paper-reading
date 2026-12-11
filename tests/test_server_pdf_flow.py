@@ -5,7 +5,9 @@ import unittest
 from unittest.mock import patch
 
 import test_server_service as fixtures
-from m5_fixtures import pdf_response, recap
+from m5_fixtures import (
+    PDF_ARXIV_URL, PDF_BIBLIOGRAPHY, deep, deep_outline, next_reading, pdf_response, position, recap,
+)
 from test_server_prerequisite_flow import requirements
 from server import service
 
@@ -22,9 +24,11 @@ class PdfFlowTests(unittest.TestCase):
         service.core.write_json(self.path / "paper.json", self.data)
         (self.path / "paper.pdf").write_bytes(b"%PDF-synthetic-only")
         self.raw = SOURCE + "\f"
+        self.layout = None
 
         def extract(command, **kwargs):
-            Path(command[-1]).write_text(self.raw, encoding="utf-8")
+            output = self.layout if "-layout" in command and self.layout is not None else self.raw
+            Path(command[-1]).write_text(output, encoding="utf-8")
 
         for mocked in (patch("server.service.shutil.which", return_value="pdftotext"),
                        patch("server.service.subprocess.run", side_effect=extract)):
@@ -48,6 +52,127 @@ class PdfFlowTests(unittest.TestCase):
         self.assertEqual(kind, "result", result)
         self.app.acknowledge(PAPER, result["id"])
         self.backend.prompts.clear()
+
+    def test_old_pdf_without_metadata_references_supplies_only_the_two_field_stages(self):
+        self.assertEqual(self.data["references"], [])
+        # A two-column layout can obscure labels even though reading order preserves them.
+        self.layout = SOURCE + "\fLeft and right column texts are interleaved on this page.\f"
+        self.raw = SOURCE + "\f" + PDF_BIBLIOGRAPHY + "\f"
+        self.backend.responses = [pdf_response(requirements())]
+        self.assertEqual(self.prepare()[0], "result")
+        for mode, value in (("continue", fixtures.overview()), ("recap", recap()),
+                            ("deep", deep_outline()), ("deep", deep()), ("continue", fixtures.point())):
+            self.backend.responses = [pdf_response(value)]
+            kind, card = self.turn(mode)
+            self.assertEqual(kind, "result", card)
+            self.app.acknowledge(PAPER, card["id"])
+        for prompt in self.backend.prompts:
+            material = json.loads(prompt.split("本轮材料（JSON 数据）：\n", 1)[1])
+            self.assertFalse(material.get("references"))
+            self.assertIn("A synthetic foundation", material["paper_text"])
+
+        history = self.app.history(PAPER)
+        for mode, make in (("position", position), ("next_reading", next_reading)):
+            with self.subTest(mode=mode):
+                self.backend.responses = [make(PDF_ARXIV_URL)]
+                kind, card = self.turn(mode)
+                self.assertEqual(kind, "result", card)
+                self.assertEqual(card["items"][0]["checked"], "citation")
+                self.assertEqual(card["items"][0]["url"], PDF_ARXIV_URL)
+                instructions, payload = self.backend.prompts[-1].split("本轮材料（JSON 数据）：\n", 1)
+                references = json.loads(payload)["references"]
+                self.assertEqual([row["label"] for row in references], ["[1]", "[2]", "[3]", "[4]"])
+                self.assertEqual(set(references[2]["links"]), {PDF_ARXIV_URL, "https://doi.org/10.1234/foundation"})
+                self.assertIn("A synthetic foundation", references[2]["text"])
+                self.assertIn("优先", instructions)
+                self.assertIn("arxiv", instructions.lower())
+                self.app.acknowledge(PAPER, card["id"])
+
+        # Replacing the PDF at the same path must change even the links of an existing label.
+        replacement_url = "https://arxiv.org/abs/2401.01234"
+        self.raw = self.raw.replace("2301.01234", "2401.01234")
+        (self.path / "paper.pdf").write_bytes(b"%PDF-new-source")
+        self.backend.responses = [position(replacement_url)]
+        kind, card = self.turn("position")
+        self.assertEqual(kind, "result", card)
+        self.assertEqual(card["items"][0]["url"], replacement_url)
+        references = json.loads(self.backend.prompts[-1].split("本轮材料（JSON 数据）：\n", 1)[1])["references"]
+        self.assertNotIn(PDF_ARXIV_URL, references[2]["links"])
+        self.assertEqual(self.app.history(PAPER)[:len(history)], history)
+
+    def test_pdf_field_stages_shorten_only_history_when_the_full_prompt_exceeds_budget(self):
+        self.raw = SOURCE + "\f" + PDF_BIBLIOGRAPHY + "\f"
+        self.shown_overview()
+        value = pdf_response(fixtures.point())
+        value["intro"] = "A detailed explanation already shown to the reader. " * 400
+        self.backend.responses = [value]
+        kind, point = self.turn()
+        self.assertEqual(kind, "result", point)
+        self.app.acknowledge(PAPER, point["id"])
+        record = self.app.record(PAPER)
+        self.assertTrue(record["concepts"])
+        baseline = {}
+        small_budget = 9_000
+
+        for limit in (service.MAX_PROMPT_CHARS, small_budget):
+            for mode, make in (("position", position), ("next_reading", next_reading)):
+                with self.subTest(limit=limit, mode=mode), patch("server.service.MAX_PROMPT_CHARS", limit):
+                    before = self.app.history(PAPER)
+                    self.backend.responses = [make(PDF_ARXIV_URL)]
+                    kind, card = self.turn(mode)
+                    self.assertEqual(kind, "result", card)
+                    self.app.acknowledge(PAPER, card["id"])
+                    prompt = self.backend.prompts[-1]
+                    material = json.loads(prompt.split("本轮材料（JSON 数据）：\n", 1)[1])
+                    self.assertLessEqual(len(prompt), limit)
+                    if limit != small_budget:
+                        self.assertGreater(len(prompt), small_budget)
+                        self.assertEqual(material["history"], [
+                            {key: val for key, val in item.items() if key != "asked"} for item in before
+                        ])
+                        self.assertEqual(material["paper_text"], f"[PDF 第 1 页]\n{SOURCE}\n\n[PDF 第 2 页]\n{PDF_BIBLIOGRAPHY}")
+                        self.assertEqual(len(material["references"]), 4)
+                        self.assertEqual(material["concept_record"], record)
+                        baseline[mode] = {key: val for key, val in material.items() if key != "history"}
+                    else:
+                        self.assertEqual({key: val for key, val in material.items() if key != "history"}, baseline[mode])
+                        prior = next(item for item in material["history"] if item["type"] == "point")
+                        self.assertEqual(prior["point"], point["point"])
+                        self.assertEqual(prior["where"]["page"], point["where"]["page"])
+                        self.assertNotIn(value["intro"].strip(), prompt)
+        saved_point = next(item for item in self.app.history(PAPER) if item["id"] == point["id"])
+        self.assertEqual(saved_point, point)
+
+    def test_pdf_rejects_unmatched_labels_and_links_borrowed_from_another_row(self):
+        self.raw = SOURCE + "\f" + PDF_BIBLIOGRAPHY + "\f"
+        self.shown_overview()
+        before = self.app.history(PAPER)
+        for mode, invalid in (("position", position("https://doi.org/10.1234/comparison")),
+                              ("next_reading", next_reading(PDF_ARXIV_URL))):
+            with self.subTest(mode=mode):
+                if mode == "next_reading":
+                    invalid["items"][0]["ref"] = "[03]"
+                self.backend.responses = [invalid, invalid]
+                calls = len(self.backend.prompts)
+                kind, message = self.turn(mode)
+                self.assertEqual(kind, "error", message)
+                self.assertEqual(len(self.backend.prompts) - calls, 2)
+                self.assertEqual(self.app.history(PAPER), before)
+
+    def test_oversized_pdf_with_a_blank_page_shortcuts_only_when_references_are_absent(self):
+        self.shown_overview()
+        self.raw = SOURCE * 200 + "\f\n\f"
+        with patch("server.service.MAX_PROMPT_CHARS", 1000):
+            kind, card = self.turn("position")
+            self.assertEqual(kind, "result", card)
+            self.assertEqual(card["items"], [])
+            self.app.acknowledge(PAPER, card["id"])
+            (self.path / "paper.pdf").write_bytes(b"%PDF-replacement-with-references")
+            self.raw = SOURCE * 200 + "\f" + PDF_BIBLIOGRAPHY + "\f"
+            kind, message = self.turn("next_reading")
+            self.assertEqual(kind, "error", message)
+            self.assertIn("1,000", message)
+        self.assertEqual(self.backend.prompts, [])
 
     def test_pdf_point_sends_canonical_page_choices_to_the_generator(self):
         self.raw = "\f".join(f"{SOURCE} Page {p}." for p in range(1, 9))

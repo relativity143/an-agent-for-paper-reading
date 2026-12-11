@@ -28,7 +28,7 @@ from . import records
 from . import map_layout
 from . import prerequisites as prerequisite_analysis
 from . import stages
-from . import pdf_equations
+from . import pdf_equations, pdf_references
 from .paper_material import MATH_NOTATION_RULE, PaperMaterial, format_material
 from . import stage_receipts
 
@@ -156,7 +156,7 @@ def _poppler_pages(executable, path, target, *options):
     return [_compact_pdf_page(page) for page in pages]
 
 
-def _extract_pdf_pages(path):
+def _extract_pdf_pages(path, *, allow_short_pages=False):
     """Use reading order for prompts, retaining layout only as evidence on the same page."""
     executable = shutil.which("pdftotext")
     if executable:
@@ -169,8 +169,8 @@ def _extract_pdf_pages(path):
                 reading = _poppler_pages(executable, path, Path(temporary) / "reading.txt")
             except (subprocess.SubprocessError, OSError, UnicodeError):
                 reading = []
-            if (reading and len(reading) == len(pages) and all(len(page) >= 20 for page in reading)
-                    and reading != pages):
+            if (reading and len(reading) == len(pages) and reading != pages
+                    and (allow_short_pages or all(len(page) >= 20 for page in reading))):
                 return _PDFPageViews(reading, pages)
     else:
         try:
@@ -184,18 +184,19 @@ def _extract_pdf_pages(path):
             pages = [_compact_pdf_page(page.extract_text() or "") for page in reader.pages]
         except Exception as error:
             raise ValueError("PDF 文字抽取失败；请使用未加密且含文字层的原件。") from error
-    if not pages or any(len(text) < 20 for text in pages):
+    if not pages or (not allow_short_pages and any(len(text) < 20 for text in pages)):
         raise ValueError("PDF 含无法读取的页面；目前不支持 OCR，不能据此生成全文导读。")
     return pages
 
 
-def _pdf_material(path):
-    pages = _extract_pdf_pages(path)
+def _pdf_material(path, *, for_references=False):
+    pages = _extract_pdf_pages(path, allow_short_pages=True) if for_references else _extract_pdf_pages(path)
     layout = None
     if isinstance(pages, _PDFPageViews):
         pages, layout = pages.reading, pages.layout
     text = "\n\n".join(f"[PDF 第 {i} 页]\n{page}" for i, page in enumerate(pages, 1))
-    _check_paper_length(text, pdf=True)
+    if not for_references:
+        _check_paper_length(text, pdf=True)
     return PaperMaterial(text, pages, layout_pages=layout)
 
 
@@ -535,16 +536,17 @@ class Application:
                 # An unparseable completed reply follows the same path as a non-object.
                 return None
 
-    def _read_source(self, path, data, *, for_generation=False, requested_page=None):
+    def _read_source(self, path, data, *, for_generation=False, requested_page=None, for_references=False):
         if data.get("source") not in {"pdf_only", "local_pdf"}:
             text = core.paper_text(data)
-            _check_paper_length(text)
+            if not for_references:
+                _check_paper_length(text)
             return PaperMaterial(text)
 
         pdf = self.pdf_path(path.name)
         # Bind the extracted page text to the exact file that will be rendered.
         digest = pdf_equations.source_sha256(pdf) if for_generation else None
-        source = _pdf_material(pdf)
+        source = _pdf_material(pdf, for_references=True) if for_references else _pdf_material(pdf)
         if requested_page is not None and requested_page > source.page_count:
             raise ValueError("所选 PDF 页码超过总页数。")
         source.pdf_sha256 = digest
@@ -956,15 +958,24 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
         _check_prompt_length(prompt, "论文与历史超过上下文上限，请缩小阅读材料。", pdf=pdf)
         return prompt, pages
 
-    def _stage_prompt(self, path, data, request, state, kind, *, reading_context, record, source=None):
+    def _stage_prompt(self, path, data, request, state, kind, *, reading_context, record, source=None, references=None):
         source = source or self._read_source(path, data)
         text, pages = source.text, source.page_count
         material = {"paper": path.name, "type": kind, "request": request,
                     "reading_context": reading_context, "concept_record": record,
                     "history": self._displayed_history(state), "paper_text": text,
-                    "source_url": public_source_url(data), "references": data.get("references", []),
+                    "source_url": public_source_url(data),
+                    "references": data.get("references", []) if references is None else references,
                     "pdf_pages": pages, "valid_ids": sorted(source_ids(data))}
         prompt = stages.prompt(kind, material, equations=source.equations)
+        if pages is not None and kind in stages.CITATION_MODES and len(prompt) > MAX_PROMPT_CHARS:
+            # Citation choices need the paper and its references in full. Older teaching
+            # prose can give way to a record of what was read and where it appeared.
+            material["history"] = [
+                {key: item[key] for key in ("type", "point", "where", "section", "title") if key in item}
+                for item in material["history"]
+            ]
+            prompt = stages.prompt(kind, material, equations=source.equations)
         _check_prompt_length(prompt, "论文与实际讲解历史超过上下文上限，尚未生成本阶段内容。", pdf=pages is not None)
         return prompt, pages
 
@@ -1052,14 +1063,32 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                     if next_item is None and self._repeat_target(state, effective) is None:
                         raise ValueError("当前主线已讲完。可以选中原文提问，或使用读完之后的阶段。")
             task.emit("status", "按本次说明核对原文，整理必要基础。")
-            source = self._read_source(path, data, for_generation=True, requested_page=effective.get("page"))
+            source = self._read_source(path, data, for_generation=True, requested_page=effective.get("page"),
+                                       for_references=kind in stages.CITATION_MODES)
+            if source.pages is not None and data.get("references"):
+                # Some imports carry old metadata. Only the current PDF can supply citations.
+                data = {**data, "references": []}
+            references = data.get("references", [])
+            if kind in stages.CITATION_MODES:
+                if source.pages is not None:
+                    # Derive from the same PDF snapshot as the prompt, including for older imports.
+                    references = pdf_references.parse_references(dict(enumerate(source.pages, 1)))
+                if not references:
+                    note = ("没能从这份 PDF 里认出带编号的参考文献，所以暂时列不出来。" if source.pages is not None
+                            else "这篇论文没有可供选读的参考文献条目，所以暂时列不出来。")
+                    result = {"type": kind, "id": uuid.uuid4().hex, "paper": path.name,
+                              "items": [], "note": note, "asked": None}
+                    self._save_generated(task, path, source, record_version, result)
+                    return
+                _check_paper_length(source.text, pdf=source.pages is not None)
             pdf_point = kind == "point" and source.pages is not None
             question_point = _is_question_point(kind, effective)
 
             def build():
                 if stage_mode:
                     return self._stage_prompt(path, data, effective, state, kind,
-                                              reading_context=reading_context, record=record, source=source)
+                                              reading_context=reading_context, record=record, source=source,
+                                              references=references)
                 return self._prompt(path, data, effective, state, kind, reading_context=reading_context,
                                     current_explanations=current_explanations, record=record, source=source)
 
@@ -1091,7 +1120,7 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                     if stage_mode:
                         result = stages.validate(value, kind=kind, paper=path.name, valid_ids=source_ids(data),
                             pages=pages, record=record, history=self._displayed_history(state),
-                            references=data.get("references", []))
+                            references=references)
                         records.mark_displayed(record, result, core.now())
                     else:
                         result = validate_explanation(value, paper=path.name, valid_ids=source_ids(data),
@@ -1127,39 +1156,9 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
                 break
             result["asked"] = ({name: effective.get(name) for name in ("quote", "question", "where", "page")}
                                if kind == "point" and effective["mode"] == "ask" else None)
-            with core.file_lock(path / ".agent.lock"), self.lock:
-                task.cancellation.check()
-                if self.closed:
-                    raise ValueError("服务正在关闭，本轮已取消。")
-                if source.pdf_sha256 is not None:
-                    try:
-                        current_digest = pdf_equations.source_sha256(self.pdf_path(path.name))
-                    except OSError as error:
-                        raise ValueError("本轮期间 PDF 原件发生变化，讲解未保存。") from error
-                    if current_digest != source.pdf_sha256:
-                        raise ValueError("本轮期间 PDF 原件发生变化，讲解未保存。")
-                latest = self._state(path)
-                if self._record(latest)["version"] != record_version:
-                    raise ValueError("概念记录在生成时发生变化，本轮未保存，请重新确认后再试。")
-                latest["explanations"].append(result)
-                latest.setdefault("explanation_record_versions", {})[result["id"]] = record_version
-                if question_point:
-                    focus = records.asked_known_concept(effective["question"], reported_name, result, record)
-                    if focus:
-                        # Only one card can await display. Keep this receipt intent
-                        # out of the public card and commit it atomically with the card.
-                        latest["pending_question_focus"] = {"explanation": result["id"], "name": focus}
-                if kind == "point":
-                    latest["pending"] = None
-                core.write_json(path / "agent-state.json", latest)
-                if session_key and kind in {"overview", "point"}:
-                    ids = self.reading_sessions.pop(session_key, [])
-                    self.reading_sessions[session_key] = (ids + [result["id"]])[-6:]
-                    while len(self.reading_sessions) > 128:
-                        self.reading_sessions.popitem(last=False)
-                if kind == "overview":
-                    self._save_outline(path, result)
-                task.emit("result", result)
+            focus = (records.asked_known_concept(effective["question"], reported_name, result, record)
+                     if question_point else None)
+            self._save_generated(task, path, source, record_version, result, session_key=session_key, focus=focus)
         except ValueError as error:
             self._generation_error(task, str(error))
         except BackendError as error:
@@ -1170,6 +1169,40 @@ repeat_point 不为 null 时，本轮必须在其 where 重讲同一点，progre
             with self.lock:
                 if self.active.get(path.name) == task.id and not task.cleanup_pending:
                     self.active.pop(path.name, None)
+
+    def _save_generated(self, task, path, source, record_version, result, *, session_key=None, focus=None):
+        """Publish all cards through the same source, cancellation and display-receipt checks."""
+        kind = result["type"]
+        with core.file_lock(path / ".agent.lock"), self.lock:
+            task.cancellation.check()
+            if self.closed:
+                raise ValueError("服务正在关闭，本轮已取消。")
+            if source.pdf_sha256 is not None:
+                try:
+                    current_digest = pdf_equations.source_sha256(self.pdf_path(path.name))
+                except OSError as error:
+                    raise ValueError("本轮期间 PDF 原件发生变化，讲解未保存。") from error
+                if current_digest != source.pdf_sha256:
+                    raise ValueError("本轮期间 PDF 原件发生变化，讲解未保存。")
+            latest = self._state(path)
+            if self._record(latest)["version"] != record_version:
+                raise ValueError("概念记录在生成时发生变化，本轮未保存，请重新确认后再试。")
+            latest["explanations"].append(result)
+            latest.setdefault("explanation_record_versions", {})[result["id"]] = record_version
+            if focus:
+                # Commit the receipt intent with the card, outside the public response.
+                latest["pending_question_focus"] = {"explanation": result["id"], "name": focus}
+            if kind == "point":
+                latest["pending"] = None
+            core.write_json(path / "agent-state.json", latest)
+            if session_key and kind in {"overview", "point"}:
+                ids = self.reading_sessions.pop(session_key, [])
+                self.reading_sessions[session_key] = (ids + [result["id"]])[-6:]
+                while len(self.reading_sessions) > 128:
+                    self.reading_sessions.popitem(last=False)
+            if kind == "overview":
+                self._save_outline(path, result)
+            task.emit("result", result)
 
     def _check_result(self, result, request, state, data, pages, *, record=None):
         def check_pages(value, path):

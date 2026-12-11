@@ -4,7 +4,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import test_server_service as fixtures
-from m5_fixtures import REFERENCE, deep_outline, next_reading, pdf_response, position, recap
+from m5_fixtures import PDF_ARXIV_URL, PDF_BIBLIOGRAPHY, deep_outline, next_reading, pdf_response, position, recap
 from test_server_prerequisite_flow import requirements
 from server import service
 
@@ -17,7 +17,7 @@ class EquationReadingTests(TestCase):
     def setUp(self):
         fixtures.ServiceTests.setUp(self)
         self.data = service.core.read_json(self.path / "paper.json")
-        self.data.update(source="local_pdf", references=[REFERENCE])
+        self.data.update(source="local_pdf", references=[])
         service.core.write_json(self.path / "paper.json", self.data)
         self.pdf = self.path / "paper.pdf"
         self.pdf.write_bytes(b"%PDF isolated synthetic source")
@@ -61,12 +61,14 @@ class EquationReadingTests(TestCase):
         return json.JSONDecoder().raw_decode(prompt.split("本轮材料（JSON 数据）：\n", 1)[1])[0]
 
     def test_table_in_every_flow_and_in_repair_is_cached_by_pdf_bytes(self):
+        self.mock("server.service._extract_pdf_pages", return_value=[SOURCE + "\nx y\n(1)\n" + PDF_BIBLIOGRAPHY])
         self.assertIsNone(self.app.metadata(PAPER)["equations"])
         self.assertEqual(self.prepare({}, requirements())[0], "result")
         self.assertTrue((self.path / "equations.json").is_file())
         self.assertTrue(any(k == "status" and "公式" in v for _, k, v in self.events))
         for mode, response in (("continue", fixtures.overview()), ("recap", recap()), ("deep", deep_outline()),
-                               ("position", position()), ("next_reading", next_reading()), ("continue", fixtures.point())):
+                               ("position", position(PDF_ARXIV_URL)), ("next_reading", next_reading(PDF_ARXIV_URL)),
+                               ("continue", fixtures.point())):
             kind, result = self.turn(response, mode)
             self.assertEqual(kind, "result", result)
             self.app.acknowledge(PAPER, result["id"])
@@ -84,6 +86,32 @@ class EquationReadingTests(TestCase):
         self.assertEqual(self.app.content(PAPER)["equations"], [])
         self.assertEqual(self.prepare()[0], "result")
         self.assertEqual(len(self.calls), 2)
+
+    def test_pdf_without_references_spends_no_text_or_image_calls_and_replays_until_displayed(self):
+        kind, overview = self.turn(fixtures.overview(), "continue")
+        self.assertEqual(kind, "result", overview)
+        self.app.acknowledge(PAPER, overview["id"])
+        self.assertEqual((len(self.backend.prompts), len(self.calls)), (1, 1))
+        # A changed PDF forces a fresh transcription if the no-references path reaches the image backend.
+        self.pdf.write_bytes(b"%PDF changed synthetic source without a bibliography")
+        old_log = self.store.log_show(PAPER, last=0)
+        notes = []
+        cards = []
+        for mode in ("position", "next_reading"):
+            kind, card = self.turn(None, mode)
+            self.assertEqual(kind, "result", card)
+            self.assertEqual((card["type"], card["items"]), (mode, []))
+            self.assertIn("参考文献", card["note"])
+            self.assertNotRegex(card["note"], r"(?i)references|\bref\b|label")
+            self.assertEqual(self.turn(None, mode), ("result", card))
+            for _ in range(2):
+                self.assertEqual(self.app.acknowledge(PAPER, card["id"]), {"id": card["id"], "displayed": True})
+            notes.append(card["note"])
+            cards.append(card)
+        self.assertEqual(notes[0], notes[1])
+        self.assertEqual(self.app.history(PAPER), [overview, *cards])
+        self.assertEqual(self.store.log_show(PAPER, last=0), old_log)
+        self.assertEqual((len(self.backend.prompts), len(self.calls)), (1, 1))
 
     def test_prerequisites_and_equations_check_both_orders_on_the_marked_page(self):
         reading = ["The first result continues here.\nSecond column.", "Material on another page."]
